@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The package links, PLAYBOOK, estimator README and demo notebook point to
+  GitHub, arXiv and eddielandesberg.com. cimolabs.com has been retired and
+  forwards there.
+
 ## [0.11.0] - 2026-11-24
 
 Adds `compare_judges`. No existing default or output changes.
