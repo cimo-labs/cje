@@ -195,7 +195,7 @@ If decile residuals trend with score or covariates (not just a level shift), ref
 
 **How to decide:** Plot `Y - f_old(S)` by score decile. Flat = Step B suffices. Trending = Step C needed.
 
-For the full analysis of correction strategies, see [Post-Audit Drift Correction](https://cimolabs.com/research/offset-vs-refit).
+For the full analysis of correction strategies, see [Post-Audit Drift Correction](https://eddielandesberg.com/writing/offset-vs-refit/).
 
 ---
 

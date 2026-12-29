@@ -14,9 +14,9 @@ include = [
     { path = "cje/.agents/skills/cje/reference.md", format = ["sdist", "wheel"] },
 ]
 readme = "README.md"
-homepage = "https://cimolabs.com/cje"
+homepage = "https://github.com/cimo-labs/cje"
 repository = "https://github.com/cimo-labs/cje"
-documentation = "https://cimolabs.com/cje"
+documentation = "https://github.com/cimo-labs/cje#readme"
 keywords = ["evaluation", "llm", "llm-judge", "causal-inference", "calibration", "judge-calibration"]
 classifiers = [
     "Intended Audience :: Science/Research",
@@ -51,7 +51,7 @@ pre-commit = "^3.7"
 ipykernel = "^6.29.5"
 nbformat = "^5.10"
 nbconvert = "^7.16"
-# Documentation now hosted on cimolabs.com - Sphinx dependencies removed
+# Documentation is the README, PLAYBOOK.md and guides/ - no Sphinx dependencies
 pytest-xdist = "^3.7.0"
 matplotlib = "^3.8"  # Required for testing visualization code
 
