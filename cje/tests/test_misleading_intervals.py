@@ -10,7 +10,6 @@ import logging
 from typing import Any, Dict, List, Optional
 
 import numpy as np
-import pandas as pd
 import pytest
 
 from cje import analyze_dataset, compare_judges, stratified_rate_ci, transport_audit
@@ -373,8 +372,15 @@ def test_coarse_judge_scores_do_not_match_by_chance() -> None:
 # ------------------------------------------------------------------- blank ids
 
 
+class NAType:
+    """Stands in for pandas.NA, which is matched by type name: pandas is optional."""
+
+    def __repr__(self) -> str:
+        return "<NA>"
+
+
 @pytest.mark.parametrize(
-    "blank", [None, float("nan"), np.float64("nan"), "", "  ", "nan", pd.NA, pd.NaT]
+    "blank", [None, float("nan"), np.float64("nan"), "", "  ", "nan", NAType()]
 )
 def test_blank_ids_are_refused_everywhere(blank: Any) -> None:
     rng = np.random.default_rng(3)
@@ -398,6 +404,18 @@ def test_blank_ids_are_refused_everywhere(blank: Any) -> None:
         analyze_dataset(fresh_draws_data={"a": rows})
     valid, issues = validate_direct_data([{**r, "target_policy": "a"} for r in rows])
     assert not valid and any("10/60 records" in issue for issue in issues)
+
+
+def test_real_pandas_missing_values_are_blank() -> None:
+    pd = pytest.importorskip("pandas")
+    ids = pd.Series(["p1", None, "p3"], dtype="string")
+    assert [is_blank_id(value) for value in (pd.NA, pd.NaT, *ids)] == [
+        True,
+        True,
+        False,
+        True,
+        False,
+    ]
 
 
 def test_a_blank_id_falls_back_to_the_prompt_text() -> None:
