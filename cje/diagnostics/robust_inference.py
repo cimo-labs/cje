@@ -13,6 +13,8 @@ from typing import (
     Optional,
     Any,
     Callable,
+    Mapping,
+    Sequence,
     TYPE_CHECKING,
     Literal,
     cast,
@@ -1052,6 +1054,196 @@ def rare_outcome_note(count: Tuple[int, int]) -> str:
     )
 
 
+def identical_outcomes(
+    outcomes: np.ndarray, propensities: np.ndarray, cluster_ids: np.ndarray
+) -> Optional[Dict[str, float]]:
+    """What a set of labels supports when every labelled outcome is the same.
+
+    There is then no variation to build a standard error from: the usual one is
+    zero. Returns the shared ``value``, the outcome scale's ``min`` and ``max``, and
+    the ``n_prompts`` that limit the interval with the ``share`` of the evaluation
+    rows they stand for, for `identical_outcome_limits`. At equal label rates that is
+    every labelled prompt and 1. At unequal rates a different outcome can hide where
+    few rows were labelled, so it is the group of lowest-rate prompts that leaves the
+    most room. Returns None when the outcomes differ.
+    """
+    if not len(outcomes) or len(np.unique(np.round(outcomes, 6))) > 1:
+        return None
+    order = np.argsort(propensities, kind="stable")
+    rates = np.asarray(propensities, dtype=float)[order]
+    carried = np.cumsum(1.0 / rates)
+    first = np.zeros(len(rates))
+    first[np.unique(np.asarray(cluster_ids)[order], return_index=True)[1]] = 1.0
+    prompts = np.cumsum(first)
+    ends = np.searchsorted(rates, np.unique(rates), side="right") - 1
+    shares, counts = carried[ends] / carried[-1], prompts[ends]
+    # Which group leaves the most room barely depends on the confidence level.
+    worst = int(np.argmax(shares * _unseen_share(counts, 0.05)))
+    return {
+        "value": float(np.mean(outcomes)),
+        "n_prompts": int(counts[worst]),
+        "share": float(shares[worst]),
+        "min": 0.0,
+        "max": 1.0,
+    }
+
+
+def _unseen_share(n_prompts: Any, alpha: float) -> Any:
+    """Jeffreys upper limit for an outcome that none of ``n_prompts`` showed."""
+    return stats.beta.ppf(1 - alpha / 2, 0.5, np.asarray(n_prompts) + 0.5)
+
+
+def identical_outcome_limits(
+    record: Mapping[str, float], alpha: float
+) -> Tuple[float, float]:
+    """Interval for a mean when all ``n_prompts`` labelled outcomes were identical.
+
+    With no different outcome among ``n`` prompts, the share that differs is below
+    its Jeffreys upper limit, and a differing outcome is at worst the scale's
+    minimum or maximum. For a yes/no outcome at one label rate this is the interval
+    `cje.stratified_rate_ci` gives. NaN when the scale is not known, only guessed
+    from the labels (``min`` equals ``max``).
+    """
+    if not float(record["max"]) > float(record["min"]):
+        return float("nan"), float("nan")
+    value = float(record["value"])
+    unseen = float(record["share"]) * float(_unseen_share(record["n_prompts"], alpha))
+    return (
+        value - (value - float(record["min"])) * unseen,
+        value + (float(record["max"]) - value) * unseen,
+    )
+
+
+def identical_outcome_note(record: Mapping[str, float]) -> str:
+    """Where the interval comes from when every labelled outcome was the same."""
+    checked = f"{int(record['n_prompts'])} prompts checked"
+    if float(record["share"]) < 1:
+        checked += " at the lowest label rates"
+    if not float(record["max"]) > float(record["min"]):
+        return (
+            f"every labelled outcome is the same ({checked}) and the label scale is "
+            "not declared, so no interval is given: pass "
+            "fresh_oracle_scale=(lowest, highest)"
+        )
+    return (
+        f"every labelled outcome is the same ({checked}), so the interval shows "
+        "only what that many labels rule out; "
+        "comparisons do not include that uncertainty. For a yes/no outcome use "
+        "cje.stratified_rate_ci and cje.rate_difference_ci"
+    )
+
+
+_ENTER_PAIRS_ONCE = (
+    "enter each pair once, with the rater's choice coded 1, 0.5 (tie) or 0"
+)
+_MIRRORED_NOTES = {
+    "within_prompts": (
+        "the rows of its prompts cancel out, so no interval is given. Entering each "
+        "A/B pair in both orders does this, and the estimate is then the midpoint "
+        f"whatever the raters said: {_ENTER_PAIRS_ONCE}"
+    ),
+    "across_rows": (
+        "every row has a mirror image (score and label both flipped). If each A/B "
+        "pair was entered in both orders, the estimate is the midpoint whatever the "
+        f"raters said: {_ENTER_PAIRS_ONCE}"
+    ),
+}
+_MIRRORED_MIN_GROUPS = 10
+_MIRRORED_MIN_SCORES = 5
+_MIRRORED_MIN_SHARE = 0.95
+
+
+def mirrored_pairs(
+    judge_scores: np.ndarray, oracle_labels: np.ndarray, cluster_ids: np.ndarray
+) -> Optional[str]:
+    """How one policy's rows cancel, as when each pair was entered both ways.
+
+    ``"within_prompts"`` when the rows of the labelled prompts cancel: they differ
+    within the prompt, yet every prompt has the same mean. A few exceptions (one
+    label slip in twenty repeated prompts) do not hide it when at least ten prompts,
+    and most of the labelled ones, cancel. Judge scores that cancel this way count
+    too, since then perhaps only one order was labelled. ``"across_rows"`` when too
+    few rows share a prompt to tell, but every (score, label) row has its mirror
+    image; evenly spaced scores can do that innocently, so it is a reason to check,
+    not a verdict. Otherwise None.
+
+    Unlabelled rows carry NaN. The score rules need five distinct scores within
+    prompts and ten across rows, so coarse judges do not match by chance.
+    """
+    scores = np.asarray(judge_scores, dtype=float)
+    labels = np.asarray(oracle_labels, dtype=float)
+    _, codes = np.unique(cluster_ids, return_inverse=True)
+    codes = np.asarray(codes).reshape(-1)
+    known = ~np.isnan(labels)
+
+    def cancel(values: np.ndarray, prompts: np.ndarray) -> Optional[bool]:
+        """Whether rows cancel within prompts; None when too few repeat to tell."""
+        size = np.bincount(prompts, minlength=1)
+        repeated = size > 1
+        if not repeated.any() or np.sum(size > 0) < 2:
+            return None
+        means = np.bincount(prompts, weights=values, minlength=1) / np.maximum(size, 1)
+        centre = np.median(means[repeated])
+        level = np.abs(means - centre) <= 1e-9
+        apart = np.bincount(prompts, weights=np.abs(values - centre) > 1e-6) > 0
+        n_cancel = int(np.sum(level & apart & repeated))
+        if n_cancel and level[size > 0].all():
+            return True
+        if not n_cancel or np.mean(level[repeated]) < _MIRRORED_MIN_SHARE:
+            return False
+        enough = n_cancel >= _MIRRORED_MIN_GROUPS and n_cancel > np.sum(size > 0) / 2
+        return True if enough else None
+
+    verdict = cancel(labels[known], codes[known])
+    n_scores = len(np.unique(np.round(scores, 8)))
+    if verdict is None and n_scores >= _MIRRORED_MIN_SCORES:
+        verdict = cancel(scores, codes)
+    if verdict is not None:
+        return "within_prompts" if verdict else None
+    if n_scores < 2 * _MIRRORED_MIN_SCORES or known.sum() < _MIRRORED_MIN_GROUPS:
+        return None
+    centre = (np.min(scores) + np.max(scores)) / 2
+
+    def ordered(s: np.ndarray, y: np.ndarray) -> np.ndarray:
+        table = np.round(np.column_stack([s, np.where(known, y, -1.0)]), 6) + 0.0
+        result: np.ndarray = table[np.lexsort((table[:, 1], table[:, 0]))]
+        return result
+
+    flipped = ordered(centre - scores, 1.0 - labels)
+    same = np.array_equal(ordered(scores - centre, labels), flipped)
+    return "across_rows" if same else None
+
+
+def label_caveats(
+    point_diagnostics: Mapping[str, Any], policies: Sequence[str]
+) -> Dict[str, str]:
+    """The one thing wrong with each affected policy's labels, worst first.
+
+    Reads the per-policy lists of a point estimate's diagnostics: rows entered as
+    mirrored pairs, then identical outcomes, then too few of the rarer outcome.
+    """
+
+    def entries(key: str) -> List[Any]:
+        listed = point_diagnostics.get(key)
+        listed = list(listed) if isinstance(listed, (list, tuple)) else []
+        return listed + [None] * (len(policies) - len(listed))
+
+    caveats: Dict[str, str] = {}
+    for policy, mirrored, identical, rare in zip(
+        policies,
+        entries("mirrored_pairs"),
+        entries("identical_outcomes"),
+        entries("rare_outcome_counts"),
+    ):
+        if mirrored:
+            caveats[policy] = _MIRRORED_NOTES[str(mirrored)]
+        elif identical:
+            caveats[policy] = identical_outcome_note(identical)
+        elif rare:
+            caveats[policy] = rare_outcome_note(rare)
+    return caveats
+
+
 def compute_direct_point_estimate(
     calibrated_full: np.ndarray,
     eval_table: DirectEvalTable,
@@ -1125,6 +1317,8 @@ def compute_direct_point_estimate(
         # Per policy: (rarer-outcome clusters, clusters checked) when too few of
         # them support the standard error; None otherwise.
         "rare_outcome_counts": [],
+        # Per policy: `identical_outcomes` when every label it rests on agrees.
+        "identical_outcomes": [],
     }
     if correction_weight not in ("one", "tuned"):
         raise ValueError(
@@ -1147,6 +1341,7 @@ def compute_direct_point_estimate(
             diagnostics["labelled_clusters"].append(0)
             diagnostics["labelled_outcomes_constant"].append(False)
             diagnostics["rare_outcome_counts"].append(None)
+            diagnostics["identical_outcomes"].append(None)
             continue
         policy_weights = weights[rows]
         observed = eval_table.oracle_mask[rows]
@@ -1253,18 +1448,20 @@ def compute_direct_point_estimate(
         diagnostics["labelled_clusters"].append(n_labelled_clusters)
         diagnostics["labelled_outcomes_constant"].append(labelled_constant)
         uses_own_labels = route in ("direct_oracle", "augmented")
+        own_labels = (
+            eval_table.oracle_labels[rows][observed],
+            (
+                label_propensities[rows][observed]
+                if label_design.kind == "known_propensity"
+                else np.ones(n_labelled_rows)
+            ),
+            labelled_cluster_ids,
+        )
         diagnostics["rare_outcome_counts"].append(
-            rare_outcome_count(
-                eval_table.oracle_labels[rows][observed],
-                (
-                    label_propensities[rows][observed]
-                    if label_design.kind == "known_propensity"
-                    else np.ones(n_labelled_rows)
-                ),
-                labelled_cluster_ids,
-            )
-            if uses_own_labels
-            else None
+            rare_outcome_count(*own_labels) if uses_own_labels else None
+        )
+        diagnostics["identical_outcomes"].append(
+            identical_outcomes(*own_labels) if uses_own_labels else None
         )
 
     return DirectPointEstimate(estimates, pseudo_outcomes, diagnostics)

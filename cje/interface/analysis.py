@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .._ids import is_blank_id
 from ..calibration import calibrate_dataset
 from ..data.loaders import CalibrationRecords, DatasetLoader
 from ..data.models import Dataset, EstimationResult
@@ -756,6 +757,17 @@ def analyze_dataset(
     with judge_units_for_warnings(fresh_judge_public_scale):
         results = estimator_obj.fit_and_estimate()
     declared_output_scale = coerce_scale(output_scale, field_name="output_scale")
+    if (
+        declared_output_scale is not None
+        and norm_info is not None
+        and norm_info.oracle_scale_origin == "observed"
+        and fresh_oracle_public_scale.span == 0
+    ):
+        raise ValueError(
+            f"Every oracle label is {fresh_oracle_public_scale.min_val:g}, so the "
+            "label scale cannot be read from the data, and output_scale only sets "
+            "how results are displayed. Pass fresh_oracle_scale=(lowest, highest)."
+        )
     if mixed_direct_without_calibration:
         # Oracle and judge values can have different public scales. A single
         # result vector cannot honestly claim either one — a declared
@@ -1206,7 +1218,7 @@ def _warn_data_quality(
                 row_id = read_aliased_field(record, "row_id")
                 draw_idx = read_aliased_field(record, "draw_idx")
                 prompt_id = read_aliased_field(record, "prompt_id")
-                if prompt_id is None:
+                if is_blank_id(prompt_id):
                     prompt_id = read_aliased_field(record, "prompt")
             except ValueError:
                 continue
@@ -1979,6 +1991,18 @@ def _denormalize_results(
                 float(value) * scale_factor for value in corrections
             ]
 
+        # A scale read off the labels says nothing about values never seen.
+        guessed = (
+            fresh_norm_info is not None
+            and fresh_norm_info.oracle_scale_origin == "observed"
+        )
+        for record in point_estimator.get("identical_outcomes") or []:
+            if record:
+                if guessed:
+                    record["min"] = record["max"] = record["value"]
+                for key in ("value", "min", "max"):
+                    record[key] = float(output_scale.inverse(float(record[key])))
+
     # Also denormalize bootstrap CIs if present (metadata mirror AND the
     # typed ci_info record must stay in sync)
     if "bootstrap_ci" in results.metadata:
@@ -1990,6 +2014,11 @@ def _denormalize_results(
             float(v * scale_factor + output_scale.min_val) for v in boot_ci["upper"]
         ]
         if results.ci_info is not None and results.ci_info.method == "percentile":
+            results.ci_info.lower = list(boot_ci["lower"])
+            results.ci_info.upper = list(boot_ci["upper"])
+            # Store the limits that ci() reports, widened for identical labels.
+            lower, upper = results.confidence_interval(alpha=results.ci_info.alpha)
+            boot_ci["lower"], boot_ci["upper"] = lower.tolist(), upper.tolist()
             results.ci_info.lower = list(boot_ci["lower"])
             results.ci_info.upper = list(boot_ci["upper"])
 

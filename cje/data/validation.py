@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
+from .._ids import is_blank_id
 from .ingest import is_nan_label, read_aliased_field
 from .normalization import (
     ScaleDeclaration,
@@ -183,7 +184,9 @@ def validate_direct_data(
         n_missing_prompt_id = 0
         for i, record in enumerate(window):
             prompt_value = _safe_field(record, "prompt_id", i, label)
-            if prompt_value is None:
+            if is_blank_id(prompt_value) and is_blank_id(
+                _safe_field(record, "prompt", i, label)
+            ):
                 n_missing_prompt_id += 1
         if n_missing_prompt_id:
             issues.append(
@@ -239,7 +242,7 @@ def validate_direct_data(
                 oracle_counts[policy] += 1
                 oracle_values.append(float(value))
                 prompt_id = _safe_field(record, "prompt_id", i, label)
-                if prompt_id is not None and prompt_id is not field_conflict:
+                if not is_blank_id(prompt_id) and prompt_id is not field_conflict:
                     oracle_prompt_clusters.add(str(prompt_id))
             else:
                 invalid_oracle.append((i, type(value).__name__))
