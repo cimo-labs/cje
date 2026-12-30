@@ -14,9 +14,9 @@
 - `analyze_dataset` and `calibrated_mean_ci` warn when a yes/no outcome was seen
   in fewer than five of the labelled prompts that matter most to the interval,
   and `summary()` says so. Before, 200 labels with no positive reported
-  "0.000, 95% CI [0.000, 0.000]" with no caveat in the summary. Estimates and
-  intervals are unchanged. The counts are in
-  `metadata["point_estimator"]["rare_outcome_counts"]`.
+  "0.000, 95% CI [0.000, 0.000]" with no caveat in the summary. The counts are
+  in `metadata["point_estimator"]["rare_outcome_counts"]`, and such a policy's
+  status is now at least `warning`.
 - `metadata["correction_checks"][policy]` for every augmented policy, and
   `diagnostics["correction_check"]` in `calibrated_mean_ci`: `passed`, `failed`
   and the numbers behind them. `cje.diagnostics.gates` exposes
@@ -26,6 +26,39 @@
 
 ### Changed
 
+- **Identical labels no longer give a zero-width interval.** When 20 of 20
+  labels passed, `analyze_dataset` and `calibrated_mean_ci` reported 100%, 95%
+  CI [100%, 100%], `Status: good`. The interval is now what that many identical
+  labels rule out ([88%, 100%] here, as in `stratified_rate_ci`), the status is
+  `warning` and `summary()` says why. In simulations of a 98% pass rate with 20
+  labels, the old interval had zero width in 62% of runs and covered the truth
+  in 38%; the new one covered in all 400. The same holds for a policy that
+  borrows its calibration from identical labels. If the label scale is neither
+  declared nor within [0, 1], no interval is given, and `output_scale` with
+  labels that are all one value now raises: declare `fresh_oracle_scale`.
+  - Paired differences do not include this uncertainty. They are marked
+    `[identical labels: ...]`, and `best_policy()` is no longer `decision_ready`
+    when they decide it. Before, 5 of 5 passing beat 60 of 100 with p<0.001;
+    `rate_difference_ci` puts that difference at 1 to 50 points.
+  - Two policies whose paired difference never varies now show the comparison as
+    unavailable, not as [0, 0].
+- **A/B pairs entered in both orders are caught when the rows share a prompt id.**
+  Entering each pair twice, as A vs B and as B vs A with the label flipped, makes
+  the estimate 50% whatever the raters said, and it was reported as 50%, 95% CI
+  [50%, 50%], `Status: good`. When the rows of (nearly) every labelled prompt
+  cancel, there is now no interval, the status is `warning`, `summary()` says to
+  enter each pair once, and comparisons with that policy raise
+  `InferenceUnavailableError`, as they do for a policy with a single prompt. If
+  the mirrored rows have separate ids, the interval stays, and `summary()` asks
+  you to check only when every row has an exact mirror image and the judge gives
+  at least ten distinct scores.
+- **Blank ids are refused.** `calibrated_mean_ci`, `compare_judges` and
+  `transport_audit` read `None`, `NaN` and empty `cluster_ids` as one cluster,
+  and `analyze_dataset` did the same with a `NaN` or empty `prompt_id`. With half
+  the ids blank, 95% intervals covered 88% of the time. The array functions now
+  raise. In a record, a blank `prompt_id` counts as missing: the id comes from
+  the `prompt` text. With neither, an evaluation record is invalid and a
+  calibration record gets an id of its own. `cje validate` follows the same rule.
 - **A policy corrected by its own labels is no longer graded on its calibration
   map.** The score-support badge (`CAUTION`, `REFUSE-LEVEL`) and a transport
   `FAIL` describe the map, and an `augmented` estimate does not rest on it. The
@@ -52,12 +85,11 @@
   95% intervals covered. When unlabelled rows are declared at propensity 1, the
   labelled rows do not look like the declared sample, or a few rare, heavily
   weighted rows leave a design effective sample size below 20, CJE logs a
-  warning, prints a line in
-  `summary()`, sets the policy's status to at least `warning`, and
-  `best_policy()` is not `decision_ready` when that policy is in the comparison.
-  `calibrated_mean_ci` logs the same warning. The check can only find fault: it
-  catches labels strongly selected by judge score, but often misses a mild tilt
-  and never sees selection unrelated to the score.
+  warning, prints a line in `summary()`, sets the policy's status to at least
+  `warning`, and `best_policy()` is not `decision_ready` when that policy is in
+  the comparison. `calibrated_mean_ci` logs the same warning. The check can only
+  find fault: it catches labels strongly selected by judge score, but often
+  misses a mild tilt and never sees selection unrelated to the score.
 - When a leader keeps a failed gate, `best_policy().decision_note` says what its
   labels lack. It used to suggest re-running without the failed audit.
 - The package links, PLAYBOOK, estimator README and demo notebook point to

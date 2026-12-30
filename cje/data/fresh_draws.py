@@ -146,9 +146,9 @@ def _parse_fresh_draw_record(
     Preserves the review-hardened per-record semantics of the original
     load_fresh_draws_auto loop:
 
-    - prompt_id: top level -> metadata -> prompt-hash, with explicit None
-      checks so falsy-but-valid ids (0, "") survive; records with neither
-      prompt_id nor prompt text fail loudly (no fabricated index ids);
+    - prompt_id: top level -> metadata -> prompt-hash; a blank id counts as
+      absent, the falsy id 0 is valid; records with neither prompt_id nor
+      prompt text fail loudly (no fabricated index ids);
     - judge_score / oracle_label: top level first, then metadata; missing
       judge_score is never fabricated - fail clearly; a NaN oracle_label is
       read as unlabeled (counted in ``nan_label_counts`` when given);

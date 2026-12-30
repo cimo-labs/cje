@@ -30,7 +30,7 @@ To compare two models, review each the same way and use `rate_difference_ci(cand
 
 ## Why not `analyze_dataset`?
 
-`analyze_dataset` and `calibrated_mean_ci` take the margin of error from the variation among the reviewed outcomes. If none of the unflagged reviews turns up a missed case, that variation is zero, though the data still allow a miss rate of a percent or two. The interval is then too narrow. Both now warn when fewer than five reviewed prompts show the rarer outcome where it matters most.
+`analyze_dataset` and `calibrated_mean_ci` take the margin of error from the variation among the reviewed outcomes. If none of the unflagged reviews turns up a missed case, that variation is zero, though the data still allow a miss rate of a percent or two. The interval is then too narrow. Both now warn when fewer than five reviewed prompts show the rarer outcome where it matters most. When every label agrees, both give what that many identical labels rule out: 20 of 20 passing is 100%, 95% interval 88% to 100%.
 
 In simulations with 2,000 transcripts, 100 flagged and 100 unflagged reviews, 95% intervals covered the true rate this often (1,000 runs each):
 

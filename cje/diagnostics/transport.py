@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple,
 import numpy as np
 from scipy import stats
 
+from .._ids import id_strings
+
 
 logger = logging.getLogger(__name__)
 
@@ -465,10 +467,7 @@ def _validated_clusters(
         raise ValueError(
             f"cluster_ids length ({len(cluster_ids)}) must match probes ({n_probe})"
         )
-    clusters = np.asarray([str(value) for value in cluster_ids], dtype=object)
-    if any(value in ("", "None") for value in clusters):
-        raise ValueError("cluster_ids must be non-empty and non-missing")
-    return clusters
+    return np.asarray(id_strings(cluster_ids), dtype=object)
 
 
 def _validated_weights(

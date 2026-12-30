@@ -11,8 +11,8 @@ fresh_draws.py, validation.py, and the CLI:
   load and vice versa.
 - ``read_aliased_field`` / ``resolve_prompt_id``: record-level field
   aliasing (top level first, then metadata) and the review-hardened
-  prompt_id fallback semantics (explicit None checks so falsy-but-valid
-  ids like 0 or "" are never hash-replaced).
+  prompt_id fallback semantics (a blank id counts as absent; the falsy id 0
+  is valid).
 - ``read_jsonl_records`` / ``fresh_draws_data_from_file``: raw JSONL
   reading and the single-file multi-policy fresh-draws format (records
   grouped by their ``target_policy`` field).
@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+
+from .._ids import is_blank_id
 
 logger = logging.getLogger(__name__)
 
@@ -111,14 +113,14 @@ def require_prompt_identity(
     """Ensure a fresh-draw record carries a usable prompt identity.
 
     prompt_id is optional — it is auto-generated from the ``prompt`` text's
-    hash when absent (the documented fallback, shared by every fresh-draw
+    hash when absent or blank (the documented fallback, shared by every fresh-draw
     loader). A record with NEITHER prompt_id NOR prompt text cannot be
     aligned across policies, so it fails loudly instead of receiving a
     fabricated index-based id.
     """
-    if read_aliased_field(record, "prompt_id") is not None:
+    if not is_blank_id(read_aliased_field(record, "prompt_id")):
         return
-    if read_aliased_field(record, prompt_field):
+    if not is_blank_id(read_aliased_field(record, prompt_field)):
         return
     raise ValueError(
         "missing required field 'prompt_id' (and no 'prompt' text to "
@@ -429,9 +431,10 @@ def resolve_prompt_id(
 ) -> str:
     """Resolve a record's prompt_id: top level -> metadata -> auto-generate.
 
-    Explicit None checks throughout: falsy but valid ids like 0 or "" must
-    not be hash-replaced. Found ids are coerced to string so integer ids
-    like 0 survive validation and join correctly across datasets.
+    A blank id (None, NaN, pandas NA, empty text) counts as absent: read as a
+    value, it would put every such record in one prompt. The falsy id 0 is
+    valid. Found ids are coerced to string so integer ids like 0 survive
+    validation and join correctly across datasets.
 
     Auto-generation uses the prompt hash for consistency across datasets
     (fresh draws map to the same prompt_id as logged/calibration data),
@@ -450,11 +453,11 @@ def resolve_prompt_id(
         The resolved prompt_id as a string.
     """
     prompt_id = read_aliased_field(record, "prompt_id")
-    if prompt_id is not None:
+    if not is_blank_id(prompt_id):
         return str(prompt_id)
 
     prompt = read_aliased_field(record, prompt_field)
-    if prompt:
+    if not is_blank_id(prompt):
         if not isinstance(prompt, str):
             raise ValueError(
                 f"Prompt field '{prompt_field}' must be text, got "

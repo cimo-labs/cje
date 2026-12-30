@@ -20,6 +20,7 @@ import warnings
 import numpy as np
 from scipy import stats
 
+from ._ids import id_strings
 from .calibration.flexible_calibrator import validate_oracle_labels
 from .calibration.judge import JudgeCalibrator
 from .diagnostics.gates import (
@@ -43,8 +44,11 @@ from .diagnostics.robust_inference import (
     labelled_cluster_variance,
     make_calibrator_factory,
     oracle_jackknife_variance,
+    identical_outcome_limits,
+    identical_outcomes,
+    label_caveats,
+    mirrored_pairs,
     rare_outcome_count,
-    rare_outcome_note,
 )
 from .diagnostics.transport import TransportDiagnostics, audit_transportability
 
@@ -84,9 +88,10 @@ class CalibratedMeanResult:
             complete oracle coverage makes calibration unnecessary; check it
             before requesting calibrator-dependent capabilities.
         diagnostics: Dict with calibration quality, the coverage badge
-            (`boundary_card`), and inference details. Under partial coverage
-            it also holds `correction_check` (the residual correction's design
-            check); the badge has `applies_to_current_estimate` False when
+            (`boundary_card`), inference details, and `label_caveat`: why the
+            labels cannot support a normal interval, or None. Under partial
+            coverage it also holds `correction_check` (the residual correction's
+            design check); the badge has `applies_to_current_estimate` False when
             that check passes, because the corrected level does not depend on
             the calibration map.
     """
@@ -101,17 +106,19 @@ class CalibratedMeanResult:
     diagnostics: Dict[str, Any]
 
     def summary(self) -> str:
-        """One-line human-readable summary."""
+        """One-line human-readable summary, with any `label_caveat`."""
         label = (
             "Oracle mean"
             if self.diagnostics.get("estimator_route") == "direct_oracle"
             else "Calibrated mean"
         )
-        return (
+        text = (
             f"{label}: {self.estimate:.4f} (SE {self.se:.4f}, "
             f"CI [{self.ci[0]:.4f}, {self.ci[1]:.4f}], n={self.n}, "
             f"n_oracle={self.n_oracle}, {self.method})"
         )
+        caveat = self.diagnostics.get("label_caveat")
+        return f"{text}. Caution: {caveat}." if caveat else text
 
 
 def _factorize_clusters(
@@ -124,12 +131,12 @@ def _factorize_clusters(
     """
     if cluster_ids is None:
         return np.arange(n, dtype=np.int64), [f"row_{i}" for i in range(n)]
-    strings = [str(c) for c in np.asarray(cluster_ids, dtype=object)]
-    if len(strings) != n:
+    ids = np.asarray(cluster_ids, dtype=object)
+    if len(ids) != n:
         raise ValueError(
-            f"cluster_ids length ({len(strings)}) must match "
-            f"judge_scores length ({n})."
+            f"cluster_ids length ({len(ids)}) must match " f"judge_scores length ({n})."
         )
+    strings = id_strings(ids)
     unique = list(dict.fromkeys(strings))  # order of first appearance
     code_of = {c: i for i, c in enumerate(unique)}
     codes = np.array([code_of[c] for c in strings], dtype=np.int64)
@@ -222,9 +229,6 @@ def _direct_oracle_mean_ci(
     """Estimate a fully observed oracle mean without fitting a calibrator."""
     n = len(labels)
     n_clusters = int(len(np.unique(cluster_codes)))
-    count = rare_outcome_count(labels, np.ones(n), cluster_codes)
-    if count is not None:
-        logger.warning("Rare outcome: %s.", rare_outcome_note(count))
     if inference == "auto":
         resolved = "bootstrap" if n_clusters < 20 else "cluster_robust"
         reason = (
@@ -344,6 +348,49 @@ def _direct_oracle_mean_ci(
     )
 
 
+def _with_label_caveat(
+    result: CalibratedMeanResult,
+    judge: np.ndarray,
+    labels: np.ndarray,
+    cluster_codes: np.ndarray,
+    alpha: float,
+) -> CalibratedMeanResult:
+    """Record what is wrong with the labels, and fix the interval it would spoil.
+
+    Identical outcomes have a standard error of zero, so the interval becomes what
+    that many of them rule out. Mirrored pairs that cancel within every prompt give
+    the midpoint whatever the raters said, so they get no interval. ``labels`` is NaN
+    where unlabelled.
+    """
+    known = ~np.isnan(labels)
+    own = (labels[known], np.ones(int(np.sum(known))), cluster_codes[known])
+    mirrored = mirrored_pairs(judge, labels, cluster_codes)
+    identical = identical_outcomes(*own)
+    if mirrored == "within_prompts":
+        result.se = float("nan")
+        result.ci = (float("nan"), float("nan"))
+        result.diagnostics["inference_available"] = False
+        result.diagnostics["unavailable_reason"] = "mirrored_pairs"
+    elif identical is not None:
+        low, high = identical_outcome_limits(identical, alpha)
+        result.ci = (
+            float(np.minimum(result.ci[0], low)),
+            float(np.maximum(result.ci[1], high)),
+        )
+    note = label_caveats(
+        {
+            "mirrored_pairs": [mirrored],
+            "identical_outcomes": [identical],
+            "rare_outcome_counts": [rare_outcome_count(*own)],
+        },
+        ["sample"],
+    ).get("sample")
+    result.diagnostics["label_caveat"] = note
+    if note:
+        logger.warning("calibrated_mean_ci: %s.", note)
+    return result
+
+
 def _correction_weight_summary(
     rule: str, point_diagnostics: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -355,13 +402,8 @@ def _correction_weight_summary(
     if constant:
         logger.warning(
             "Every labelled outcome is identical: the residual correction and its "
-            "standard error rest on no outcome variation in the labels, so treat "
-            "the interval as provisional and label more rows if the outcome is rare. "
-            "For a yes/no outcome use cje.stratified_rate_ci."
+            "standard error rest on no outcome variation in the labels."
         )
-    for count in point_diagnostics.get("rare_outcome_counts") or []:
-        if count is not None and not constant:
-            logger.warning("Rare outcome: %s.", rare_outcome_note(count))
     return {
         "rule": rule,
         "weight": float(weights[0]),
@@ -575,7 +617,7 @@ def calibrated_mean_ci(
                 "correction_weight_reasons": [None],
             },
         )
-        return full
+        return _with_label_caveat(full, judge, labels, cluster_codes, alpha)
 
     # Fit the full-data calibrator (mask semantics: full-length scores/mask,
     # compact labels — fit_cv's boolean-mask contract).
@@ -860,7 +902,7 @@ def calibrated_mean_ci(
         f"calibrated_mean_ci [{method}]: {estimate:.4f} ± {se:.4f} "
         f"(CI [{ci[0]:.4f}, {ci[1]:.4f}], n={n}, n_oracle={n_oracle})"
     )
-    return CalibratedMeanResult(
+    result = CalibratedMeanResult(
         estimate=estimate,
         se=se,
         ci=ci,
@@ -870,6 +912,7 @@ def calibrated_mean_ci(
         calibrator=calibrator,
         diagnostics=diagnostics,
     )
+    return _with_label_caveat(result, judge, labels_nan, cluster_codes, alpha)
 
 
 def transport_audit(
