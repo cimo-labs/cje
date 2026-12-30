@@ -12,7 +12,7 @@ SKILL.md's hard rules in full, stop and read them first (`cje skill > cje_skill.
 |---|---|---|
 | `judge_score` | yes | Any bounded scale (0–1, 0–100, Likert 1–5). Declare known endpoints with `fresh_judge_scale`/`fresh_oracle_scale`; undeclared values outside [0, 1] are normalized by their observed min and max. Results return in label units (`metadata["normalization"]`). |
 | `oracle_label` | no | Ground-truth on the labeled slice. `None` (JSON `null`) or missing = unlabeled. Convert pandas blanks first (`df.astype(object).where(df.notna(), None)`): through 0.9.1 records reject `NaN`; from 0.9.2 a float `NaN` is read as unlabeled (one INFO log) and other invalid labels still raise. The array APIs always use `NaN` for unlabeled. Same scale conventions. |
-| `prompt_id` | no | Enables paired within-prompt comparisons across policies (lower-variance). Auto-generated from a hash of `prompt` if absent. |
+| `prompt_id` | no | Enables paired within-prompt comparisons across policies (lower-variance). Auto-generated from a hash of `prompt` if absent or blank; a record with neither is invalid. For A/B preferences, enter each pair once, never in both orders. |
 | `row_id` | no | Unique response ID within a policy/source (e.g. the run ID; not the `prompt_id`). Exact repeats are deduplicated with a warning; repeats with differing fields raise. Without it, re-exported duplicates count as separate rows. |
 | `observation_id` | no | Stable ID of the judged response. Set it on evaluation rows, calibration rows and transport probes: `analyze_dataset` then raises on a probe that was also used to fit the calibrator and reports cross-source label conflicts. Does not change estimates. |
 | `response` | no | Only needed for `include_response_length=True`. |
@@ -446,6 +446,9 @@ calibration floor does not apply. With one independent cluster, inference remain
 For refit-bootstrap intervals, set `inference="bootstrap", n_bootstrap=2000` instead.
 Supplying `n_bootstrap` without an inference choice selects bootstrap with a compatibility warning.
 
+- **`cluster_ids` may not contain blanks** (None, NaN, empty): they would share one cluster.
+- **`diagnostics["label_caveat"]`** is None, or says why the labels cannot support a normal
+  interval (identical labels, mirrored A/B pairs, too few of the rarer outcome). Report it.
 - **Labels must be finite and in [0, 1]** (here and in `JudgeCalibrator.fit_cv`); anything else
   raises `ValueError`. Rescale a bounded scale with `(y - lo) / (hi - lo)` and map results back
   (estimate and CI with `lo + (hi - lo) * value`, SE times `hi - lo`), or use `analyze_dataset`
@@ -846,6 +849,9 @@ randomly sampled, so exit 0 does not mean the design is sound.
 
 | Symptom | Meaning / fix |
 |---|---|
+| `every labelled outcome is the same (N prompts checked)` in `summary()` | The labels show no variation, so the interval is what N identical labels rule out. Report that interval and N, never "100%" alone; label more rows. Pairs marked `[identical labels: ...]` leave this uncertainty out: compare yes/no outcomes with `rate_difference_ci`. With `no interval is given`, declare `fresh_oracle_scale`. |
+| `the rows of its prompts cancel out` or `every row has a mirror image` in `summary()` | Each A/B pair was probably entered in both orders, which gives 50% whatever the raters said. Do not report the estimate: keep one row per pair, coded 1, 0.5 (tie) or 0. |
+| `cluster_ids must be non-empty and non-missing` / `missing required field 'prompt_id'` | Blank ids would be read as one prompt. Fill in the real ids, or give each independent row its own. |
 | `Only N independent oracle-labeled prompt clusters are available (<4 ...); returning the UNCALIBRATED raw-judge tier` warning (`analyze_dataset`, 1–3 labels) | Below the 4-cluster floor no calibrator can be fit; the run returns the flagged `naive_direct` tier. Treat as blocked; run the labeling loop (SKILL.md §Labeling); never invent labels. |
 | `ValueError: Too few unique oracle prompt clusters (N) for cross-fitted calibration. Need at least 4 independent prompt clusters ...` (`calibrated_mean_ci`) | Partial coverage requires calibration and at least four independent labeled clusters. Repeated labels within one prompt do not create independent folds. Complete coverage uses the direct oracle mean without calibration. |
 | `No oracle labels found` → `method="naive_direct"` | 0 labels: raw judge means with a loud warning. `summary()` still prints a best-by line and paired p-values; never report any of these numbers in any form (table, ordering, p-values, "context", "best guess"); treat as blocked and run the labeling loop. |

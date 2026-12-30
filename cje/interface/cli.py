@@ -603,6 +603,9 @@ def run_analysis(args: argparse.Namespace) -> int:
                 elif status != "NOT_CHECKED":
                     print(f"    residual transport: {status}")
 
+            for line in results._label_caveat_lines():
+                print(line)
+
             # As in summary(): what a borrowed calibration means comes
             # before any ranking.
             borrowed = borrowed_calibration_lines(results)

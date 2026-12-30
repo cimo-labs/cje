@@ -38,11 +38,13 @@ from ..diagnostics.robust_inference import (
     compute_direct_point_estimate,
     correction_fitted_parameters,
     direct_oracle_jackknife_estimates,
+    identical_outcomes,
+    label_caveats,
     labelled_cluster_crv1,
     labelled_cluster_df,
     labelled_cluster_variance,
+    mirrored_pairs,
     oracle_jackknife_variance,
-    rare_outcome_note,
     residual_predictions_for_evaluation,
     validate_calibration_provenance,
 )
@@ -803,6 +805,37 @@ class CalibratedDirectEstimator:
             use_augmented_estimator=self._effective_augmentation(),
             correction_weight=self.correction_weight,
         )
+        point.diagnostics["mirrored_pairs"] = [
+            mirrored_pairs(
+                eval_table.judge_scores[rows],
+                eval_table.oracle_labels[rows],
+                eval_table.prompt_ids[rows],
+            )
+            for rows in (
+                eval_table.policy_indices == index
+                for index in range(eval_table.n_policies)
+            )
+        ]
+        # A plug-in estimate borrows its calibration: when the labels behind it all
+        # agree, every prediction is that one value.
+        fitted = self.calibration_provenance
+        borrowed = (
+            None
+            if fitted is None
+            else identical_outcomes(
+                fitted.oracle_labels,
+                np.ones(len(fitted.oracle_labels)),
+                np.asarray(fitted.prompt_ids),
+            )
+        )
+        if borrowed is not None:
+            point.diagnostics["identical_outcomes"] = [
+                own if route in ("direct_oracle", "augmented") else dict(borrowed)
+                for own, route in zip(
+                    point.diagnostics["identical_outcomes"],
+                    point.diagnostics["routes"],
+                )
+            ]
         self._last_point = point
         constant = [
             name
@@ -816,17 +849,34 @@ class CalibratedDirectEstimator:
             logger.warning(
                 "Every labelled outcome is identical for policy/policies %s: the "
                 "residual correction and its standard error rest on no outcome "
-                "variation in the labels, so treat these intervals as provisional "
-                "and label more rows if the outcome is rare. For a yes/no outcome "
-                "use cje.stratified_rate_ci.",
+                "variation in the labels, so these intervals show only what that "
+                "many labels rule out. Label more rows if the outcome is rare; for a "
+                "yes/no outcome see cje.stratified_rate_ci.",
                 ", ".join(constant),
             )
-        for name, count in zip(
-            eval_table.policy_names, point.diagnostics["rare_outcome_counts"]
-        ):
-            if count is not None and name not in constant:
-                logger.warning("Policy '%s': %s.", name, rare_outcome_note(count))
+        for name, note in self._label_caveats().items():
+            if name not in constant:
+                logger.warning("Policy '%s': %s.", name, note)
         return point
+
+    def _label_caveats(self) -> Dict[str, str]:
+        """What is wrong with each affected policy's labels (`label_caveats`)."""
+        if self._last_point is None:
+            return {}
+        return label_caveats(self._last_point.diagnostics, self.target_policies)
+
+    def _mirrored_policies(self) -> List[str]:
+        """Policies whose rows cancel within every prompt: they get no interval."""
+        flags = (
+            self._last_point.diagnostics.get("mirrored_pairs", [])
+            if self._last_point is not None
+            else []
+        )
+        return [
+            name
+            for name, flag in zip(self.target_policies, flags)
+            if flag == "within_prompts"
+        ]
 
     def _assemble_result(
         self,
@@ -1009,6 +1059,10 @@ class CalibratedDirectEstimator:
                         se = float(np.sqrt(labelled["sampling_variance"]))
                         df_cluster = int(labelled["df"])
 
+            if policy in self._mirrored_policies():
+                se = float("nan")
+                se_method = "unavailable_mirrored_pairs"
+
             # Store SE method and DF for this policy (used in metadata and CI computation later)
             if not hasattr(self, "_se_methods"):
                 self._se_methods = {}
@@ -1035,6 +1089,8 @@ class CalibratedDirectEstimator:
                 unavailable_reasons[policy] = "one_cluster"
             elif policy_se_method == "unavailable_too_few_labelled_clusters":
                 unavailable_reasons[policy] = "too_few_labelled_clusters"
+            elif policy_se_method == "unavailable_mirrored_pairs":
+                unavailable_reasons[policy] = "mirrored_pairs"
         extra_metadata: Dict[str, Any] = {
             "inference": {
                 "method": "cluster_robust",
@@ -1383,6 +1439,12 @@ class CalibratedDirectEstimator:
             )
             status_per_policy[policy] = worst_status(
                 status_per_policy[policy], card_status
+            )
+
+        # Labels too few or too alike to support the interval are never "good".
+        for policy in self._label_caveats():
+            status_per_policy[policy] = worst_status(
+                status_per_policy[policy], Status.WARNING
             )
 
         diagnostics = DirectDiagnostics(
@@ -1798,6 +1860,8 @@ class CalibratedDirectEstimator:
         # compare_policies then refuses the comparison.
         if len(set(pd1.prompt_ids)) < 2 or len(set(pd2.prompt_ids)) < 2:
             return None
+        if {p1, p2} & set(self._mirrored_policies()):
+            return None
 
         if not self.paired_comparison:
             if i >= len(sampling_ses) or j >= len(sampling_ses):
@@ -2087,6 +2151,18 @@ class CalibratedDirectEstimator:
             correction_weight=self.correction_weight,
         )
 
+        # Rows that cancel within every prompt say nothing about the policy.
+        unavailable_reasons = {
+            policy: "one_cluster"
+            for policy in bootstrap_result["inference_unavailable_policies"]
+        }
+        for policy in self._mirrored_policies():
+            index = self.target_policies.index(policy)
+            unavailable_reasons.setdefault(policy, "mirrored_pairs")
+            for key in ("standard_errors", "ci_lower", "ci_upper"):
+                bootstrap_result[key][index] = np.nan
+            bootstrap_result["bootstrap_matrix"][:, index] = np.nan
+
         # ESTIMATOR CONSISTENCY: Use bootstrap's theta_hat as reported estimate.
         # The bootstrap refits calibrator on fresh draws oracle, so we must use its
         # point estimates for consistency. Using self._policy_data (logged-data calibrator)
@@ -2183,13 +2259,12 @@ class CalibratedDirectEstimator:
             "point_estimator": point.diagnostics,
             "calibration_provenance": bootstrap_result["provenance_summary"],
             "calibration_provenance_explicit": self._provenance_explicit,
-            "inference_unavailable_policies": bootstrap_result[
-                "inference_unavailable_policies"
+            "inference_unavailable_policies": [
+                policy
+                for policy in self.target_policies
+                if policy in unavailable_reasons
             ],
-            "inference_unavailable_reasons": {
-                policy: "one_cluster"
-                for policy in bootstrap_result["inference_unavailable_policies"]
-            },
+            "inference_unavailable_reasons": unavailable_reasons,
         }
 
         result = self._assemble_result(

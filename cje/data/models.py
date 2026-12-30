@@ -483,6 +483,10 @@ class EstimationResult(BaseModel):
         3. t-based CIs from metadata degrees-of-freedom info (older results)
         4. z-based CIs for large-sample approximation (fallback)
 
+        When every labelled outcome a policy rests on is the same, its standard
+        error is zero; the interval is then widened to what that many identical
+        labels rule out (``metadata["point_estimator"]["identical_outcomes"]``).
+
         Note: Bootstrap percentile CIs are precomputed at their stored alpha;
         a differing caller alpha logs a warning and returns the stored
         intervals (re-run the analysis to bootstrap at a different alpha).
@@ -493,9 +497,30 @@ class EstimationResult(BaseModel):
         Returns:
             Tuple of (lower_bounds, upper_bounds) as numpy arrays
         """
-        from scipy import stats
+        from ..diagnostics.robust_inference import identical_outcome_limits
 
         alpha = _validate_alpha(alpha)
+        lower, upper = self._standard_interval(alpha)
+        point = self.metadata.get("point_estimator")
+        records = point.get("identical_outcomes") if isinstance(point, dict) else None
+        if not records:
+            return lower, upper
+        lower, upper = np.array(lower, dtype=float), np.array(upper, dtype=float)
+        ci = self.ci_info
+        if ci is not None and ci.method == "percentile":
+            alpha = float(ci.alpha)
+        for i, record in enumerate(records):
+            if record and i < len(lower):
+                low, high = identical_outcome_limits(record, alpha)
+                # np.minimum and np.maximum keep an unavailable (NaN) interval NaN.
+                lower[i], upper[i] = np.minimum(lower[i], low), np.maximum(
+                    upper[i], high
+                )
+        return lower, upper
+
+    def _standard_interval(self, alpha: float) -> Tuple[np.ndarray, np.ndarray]:
+        """The bootstrap, t or z interval behind ``confidence_interval``."""
+        from scipy import stats
 
         # Priority 1: the typed CI record written at result-assembly time
         if self.ci_info is not None:
@@ -930,6 +955,32 @@ class EstimationResult(BaseModel):
             f"{self._transport_actions([policy])}"
         )
 
+    def _label_caveats(self) -> Dict[str, str]:
+        """Per policy, why its labels cannot support a normal interval."""
+        from ..diagnostics.robust_inference import label_caveats
+
+        point = self.metadata.get("point_estimator")
+        return label_caveats(
+            point if isinstance(point, dict) else {}, self.target_policies
+        )
+
+    def _label_caveat_lines(self) -> List[str]:
+        """The summary line per policy in ``_label_caveats``."""
+        return [f"  {name}: {note}." for name, note in self._label_caveats().items()]
+
+    def _label_problems(self) -> Tuple[Set[str], Set[str]]:
+        """Policies whose labels are all the same, and those entered as mirrors."""
+        point = self.metadata.get("point_estimator")
+        point = point if isinstance(point, dict) else {}
+        identical, mirrored = (
+            {name for name, entry in zip(self.target_policies, listed) if entry}
+            for listed in (
+                point.get("identical_outcomes") or [],
+                point.get("mirrored_pairs") or [],
+            )
+        )
+        return identical, mirrored
+
     def _transport_limitation(self, policy: str) -> Optional[str]:
         """The transport caveat printed next to ``policy``, or None."""
         status = self._transport_status(policy)
@@ -976,13 +1027,15 @@ class EstimationResult(BaseModel):
         comparison = self._compare_policies_impl(i, j, alpha, warn=False)
         difference = float(comparison["difference"])
         lower, upper = comparison.get("ci_lower"), comparison.get("ci_upper")
+        se = float(comparison["se_difference"])
+        # Rounding can leave a difference that never varies just above zero.
+        noise = 1e-12 * max(1.0, float(np.nanmax(np.abs(self.estimates))))
+        if not np.isfinite(se) or se <= noise:
+            raise ValueError(
+                "the paired standard error is zero or undefined, so there "
+                "is no interval or test for this pair"
+            )
         if lower is None or upper is None:
-            se = float(comparison["se_difference"])
-            if not np.isfinite(se) or se <= 0:
-                raise ValueError(
-                    "the paired standard error is zero or undefined, so there "
-                    "is no interval or test for this pair"
-                )
             z = float(stats.norm.ppf(1 - alpha / 2))
             lower, upper = difference - z * se, difference + z * se
         return (
@@ -1045,6 +1098,8 @@ class EstimationResult(BaseModel):
             and policy != verdict.name
         ]
         unverified = set(self._transport_unverified())
+        identical, mirrored = self._label_problems()
+        caveats = self._label_caveats()
         if not others:
             if verdict.name in unverified:
                 return False, (
@@ -1052,6 +1107,8 @@ class EstimationResult(BaseModel):
                     f"unverified (it assumes {self._calibration_source_phrase()} "
                     f"transfers). {self._transport_actions([verdict.name])}"
                 )
+            if verdict.name in mirrored:
+                return False, f"Not decision-ready: {caveats[verdict.name]}."
             return True, "Only one usable policy; there is nothing to compare."
 
         blockers = [p for p in [verdict.name, *others] if p in unverified]
@@ -1063,6 +1120,20 @@ class EstimationResult(BaseModel):
                 f"{self._calibration_source_phrase()} transfers). Name no winner "
                 f"and no lean until that changes. "
                 f"{self._transport_actions(blockers)}"
+            )
+        blockers = [p for p in [verdict.name, *others] if p in mirrored]
+        if blockers:
+            return False, (
+                f"Not decision-ready: {blockers[0]} cannot be ranked: "
+                f"{caveats[blockers[0]]}."
+            )
+        blockers = [p for p in [verdict.name, *others] if p in identical]
+        if blockers:
+            return False, (
+                f"Not decision-ready: every labelled outcome of "
+                f"{_join_names(blockers)} is the same, and the paired comparison "
+                "leaves out how uncertain that still is. For a yes/no outcome "
+                "compare with cje.rate_difference_ci; otherwise label more rows."
             )
         flagged_others = [
             p
@@ -1158,7 +1229,9 @@ class EstimationResult(BaseModel):
         # excludes 0, and whether any such pair rests on verified estimates.
         separated_unverified: List[str] = []
         separated_within_margin = False
+        separated_identical = False
         separated_unconditionally = False
+        identical, _ = self._label_problems()
         first_error: Optional[str] = None
         for i, j in pairs:
             label = f"{policies[i]} - {policies[j]}"
@@ -1185,6 +1258,8 @@ class EstimationResult(BaseModel):
                     )
                 elif within_margin:
                     separated_within_margin = True
+                elif {policies[i], policies[j]} & identical:
+                    separated_identical = True
                 else:
                     separated_unconditionally = True
             # A difference inherits a flagged input's unreliability,
@@ -1198,6 +1273,9 @@ class EstimationResult(BaseModel):
                 flag += f"  [{kind}: {', '.join(unverified)}]"
             if within_margin:
                 flag += f"  [within transport margin {margin:.3f}]"
+            alike = [p for p in (policies[i], policies[j]) if p in identical]
+            if alike:
+                flag += f"  [identical labels: {', '.join(alike)}]"
             lines.append(
                 f"  {label}: {difference:+.3f}  "
                 f"{100 * (1 - alpha):.0f}% CI [{lower:+.3f}, {upper:+.3f}]  "
@@ -1241,7 +1319,7 @@ class EstimationResult(BaseModel):
                 "(not evidence that they are equal)"
             )
         elif (
-            separated_unverified or separated_within_margin
+            separated_unverified or separated_within_margin or separated_identical
         ) and not separated_unconditionally:
             reasons = []
             if separated_unverified:
@@ -1255,6 +1333,11 @@ class EstimationResult(BaseModel):
                 reasons.append(
                     "lies within the transport margin a PASS audit allows, so "
                     "calibration error could reverse it"
+                )
+            if separated_identical:
+                reasons.append(
+                    "involves a policy whose labels are all the same, and leaves out "
+                    "how uncertain that still is"
                 )
             lines.append(
                 f"No decision-ready winner: {scope} that excludes 0 "
@@ -1278,12 +1361,12 @@ class EstimationResult(BaseModel):
         more than 10 pairs only those with the best point estimate), marked
         ``[gate-flagged: ...]``, ``[borrowed calibration: ...]``,
         ``[uncorrected calibration: ...]``, ``[unverified calibration: ...]``
-        (a mix) or ``[within transport margin m]`` (the CI excludes 0 only
+        (a mix), ``[identical labels: ...]`` or ``[within transport margin m]`` (the CI excludes 0 only
         inside the PASS-audit margin the difference relies on), plus "No
         reliable winner" when every printed paired CI includes 0, or "No
         decision-ready winner" when every printed pair whose CI excludes 0
-        involves an unverified calibration transfer or lies within such a
-        margin; and the diagnostics status (at least ``warning`` for a
+        involves an unverified calibration transfer or a policy whose labels
+        are all the same, or lies within such a margin; and the diagnostics status (at least ``warning`` for a
         transport-unverified policy).
 
         Example:
@@ -1313,12 +1396,7 @@ class EstimationResult(BaseModel):
                 f"  {policy:<{width}s}  {self.estimates[i]:.3f}  "
                 f"95% CI [{ci_lower[i]:.3f}, {ci_upper[i]:.3f}]{flag}"
             )
-        from ..diagnostics.robust_inference import rare_outcome_note
-
-        counts = self.metadata.get("point_estimator", {}).get("rare_outcome_counts")
-        for policy, count in zip(policies, counts or []):
-            if count is not None:
-                lines.append(f"  {policy}: {rare_outcome_note(count)}.")
+        lines.extend(self._label_caveat_lines())
         # Say what an unverified calibration transfer means before any ranking.
         for policy in unverified:
             lines.append(self._borrowed_calibration_line(policy))
@@ -1631,6 +1709,8 @@ class EstimationResult(BaseModel):
         """Why a policy has no interval (``inference_unavailable_reasons``)."""
         reasons = self.metadata.get("inference_unavailable_reasons")
         reason = reasons.get(policy) if isinstance(reasons, dict) else None
+        if reason == "mirrored_pairs":
+            return f"{policy!r}: the rows of its prompts cancel out"
         if reason != "too_few_labelled_clusters":
             return f"{policy!r}: fewer than two independent evaluation clusters"
         df_info = self.metadata.get("degrees_of_freedom")
@@ -1750,12 +1830,18 @@ class EstimationResult(BaseModel):
         se_difference = float(np.nanstd(deltas, ddof=1))
         ci_lower = float(np.nanpercentile(deltas, 100 * alpha / 2))
         ci_upper = float(np.nanpercentile(deltas, 100 * (1 - alpha / 2)))
+        if se_difference < 1e-12:
+            # No replicate differs from another: there is nothing to build an
+            # interval from, which is not evidence that the policies are equal.
+            se_difference, ci_lower, ci_upper = 0.0, float("nan"), float("nan")
 
         # Add-one smoothed two-sided sign test over the replicate deltas.
         # Floor is 2/(B+1): a finite bootstrap can never certify p=0.
         n_nonpos = int(np.sum(valid <= 0.0))
         n_nonneg = int(np.sum(valid >= 0.0))
         p_value = min(1.0, 2.0 * min(1 + n_nonpos, 1 + n_nonneg) / (n_valid + 1))
+        if se_difference == 0:
+            p_value = float("nan")
 
         z_score = difference / se_difference if se_difference > 0 else 0.0
 
