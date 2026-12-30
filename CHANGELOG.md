@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-30
+
+CJE no longer reports "good" when the labels cannot support it. Statuses,
+warnings and some intervals change, blank ids now raise, and rare yes/no
+outcomes get their own function. Apart from those cases, estimates and intervals
+are the same as in 0.11.0.
+
 ### Added
 
 - `stratified_rate_ci` estimates how often a rare yes/no outcome happens from
@@ -95,6 +102,14 @@
 - The package links, PLAYBOOK, estimator README and demo notebook point to
   GitHub, arXiv and eddielandesberg.com. cimolabs.com has been retired and
   forwards there.
+
+### Fixed
+
+- `analyze_dataset` reads transport probe labels on `calibration_oracle_scale`
+  when the evaluated responses have no labels and `fresh_oracle_scale` is not
+  given. Before, with a calibration scale such as (1, 5) the audit raised, and on
+  (0, 100) it could fail good data. Contributed by chenyangsu
+  ([#95](https://github.com/cimo-labs/cje/pull/95)).
 
 ## [0.11.0] - 2026-11-24
 

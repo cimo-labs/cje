@@ -80,7 +80,13 @@ def test_fit_cv_quiet_auto_with_covariates_logs_nothing_at_info(
                 calibration_mode="auto", covariate_names=covariate_names
             ).fit_cv(S[idx], B[idx], covariates=X[idx], quiet=True)
 
-    loud = [r for r in caplog.records if r.levelno >= logging.INFO]
+    # Other loggers can write at any time: after notebook tests in the same process,
+    # Jupyter logs warnings when its clients are garbage-collected.
+    loud = [
+        r
+        for r in caplog.records
+        if r.levelno >= logging.INFO and r.name.split(".")[0] == "cje"
+    ]
     assert loud == [], [r.getMessage() for r in loud]
 
 
