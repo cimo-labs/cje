@@ -2,7 +2,7 @@
 
 .PHONY: test test-examples lint format sync-skill help
 
-# Documentation now hosted on cimolabs.com
+# Documentation is the README, PLAYBOOK.md and guides/
 
 # Development commands
 test:  ## Run tests
