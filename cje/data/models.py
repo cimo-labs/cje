@@ -981,17 +981,37 @@ class EstimationResult(BaseModel):
         )
         return identical, mirrored
 
+    def _correction_check_lines(self) -> List[str]:
+        """The summary line per policy in ``_design_contradictions``."""
+        return [
+            f"  {policy}: {line}."
+            for policy, line in self._design_contradictions().items()
+        ]
+
+    def _design_contradictions(self) -> Dict[str, str]:
+        """Per policy, how its labels contradict the declared design."""
+        from ..diagnostics.gates import correction_check_line
+
+        checks = self.metadata.get("correction_checks") or {}
+        lines = {p: correction_check_line(checks.get(p)) for p in self.target_policies}
+        return {policy: line for policy, line in lines.items() if line is not None}
+
     def _transport_limitation(self, policy: str) -> Optional[str]:
         """The transport caveat printed next to ``policy``, or None."""
+        from ..diagnostics.gates import residual_corrected_suffix
+
         status = self._transport_status(policy)
+        audits = self.metadata.get("transport_audits") or {}
+        record = audits.get(policy) if isinstance(audits, dict) else None
+        observed = f"residual transport {status}" + residual_corrected_suffix(record)
         if not self._transport_provenance_known():
             # Pre-0.9.2 results: which policies have own labels is unknown,
             # so keep the conservative 0.9.1 display.
-            return None if status == "PASS" else f"residual transport {status}"
+            return None if status == "PASS" else observed
         if policy in self._transport_unverified():
             return f"{self._calibration_marker(policy)} (residual transport {status})"
         if status not in ("PASS", "NOT_CHECKED"):
-            return f"residual transport {status}"
+            return observed
         return None
 
     def _pair_transport_margin(self, policy1: str, policy2: str) -> float:
@@ -1051,13 +1071,16 @@ class EstimationResult(BaseModel):
 
         Ready only when the verdict beats every other usable policy in the
         paired comparison (each 95% CI wholly above 0), no policy in that set
-        relies on an unverified calibration transfer or failed the gates, the
-        verdict was not reached by demoting a flagged leader, and each
-        difference clears the margins of any transport audit it relies on.
+        relies on an unverified calibration transfer, failed the gates or has
+        labels that are all the same, mirrored or contradict the declared
+        design, the verdict was not reached by demoting a flagged leader, and
+        each difference clears the margins of any transport audit it relies on.
         Requiring every comparison to succeed is an intersection-union test,
         so no multiplicity adjustment is needed for the "beats every other
         policy" claim.
         """
+        from ..diagnostics.gates import correction_remedy
+
         if verdict.all_flagged:
             return False, "Not decision-ready: no policy passed the reliability gates."
         if verdict.flagged:
@@ -1068,7 +1091,13 @@ class EstimationResult(BaseModel):
             leader = verdict.runner_up
             reasons = "; ".join(verdict.runner_up_reasons or []) or "gates"
             fix = f"Resolve {leader}'s gate before ranking them."
-            if self._transport_status(
+            check = (self.metadata.get("correction_checks") or {}).get(leader)
+            if check is not None:
+                fix = (
+                    f"{leader}'s estimate is corrected by its own labels, but those "
+                    f"do not lift the gate yet: {correction_remedy(check)}."
+                )
+            elif self._transport_status(
                 leader
             ) == "FAIL" and not self._relies_on_transport(leader):
                 fix = (
@@ -1100,6 +1129,13 @@ class EstimationResult(BaseModel):
         unverified = set(self._transport_unverified())
         identical, mirrored = self._label_problems()
         caveats = self._label_caveats()
+        contradictions = self._design_contradictions()
+        for policy in [verdict.name, *others]:
+            if policy in contradictions:
+                return False, (
+                    f"Not decision-ready: check the labels of {policy} first: "
+                    f"{contradictions[policy]}."
+                )
         if not others:
             if verdict.name in unverified:
                 return False, (
@@ -1230,8 +1266,10 @@ class EstimationResult(BaseModel):
         separated_unverified: List[str] = []
         separated_within_margin = False
         separated_identical = False
+        separated_contradicted = False
         separated_unconditionally = False
         identical, _ = self._label_problems()
+        contradictions = self._design_contradictions()
         first_error: Optional[str] = None
         for i, j in pairs:
             label = f"{policies[i]} - {policies[j]}"
@@ -1260,6 +1298,8 @@ class EstimationResult(BaseModel):
                     separated_within_margin = True
                 elif {policies[i], policies[j]} & identical:
                     separated_identical = True
+                elif {policies[i], policies[j]} & set(contradictions):
+                    separated_contradicted = True
                 else:
                     separated_unconditionally = True
             # A difference inherits a flagged input's unreliability,
@@ -1276,6 +1316,9 @@ class EstimationResult(BaseModel):
             alike = [p for p in (policies[i], policies[j]) if p in identical]
             if alike:
                 flag += f"  [identical labels: {', '.join(alike)}]"
+            suspect = [p for p in (policies[i], policies[j]) if p in contradictions]
+            if suspect:
+                flag += f"  [labels contradict design: {', '.join(suspect)}]"
             lines.append(
                 f"  {label}: {difference:+.3f}  "
                 f"{100 * (1 - alpha):.0f}% CI [{lower:+.3f}, {upper:+.3f}]  "
@@ -1319,7 +1362,10 @@ class EstimationResult(BaseModel):
                 "(not evidence that they are equal)"
             )
         elif (
-            separated_unverified or separated_within_margin or separated_identical
+            separated_unverified
+            or separated_within_margin
+            or separated_identical
+            or separated_contradicted
         ) and not separated_unconditionally:
             reasons = []
             if separated_unverified:
@@ -1338,6 +1384,10 @@ class EstimationResult(BaseModel):
                 reasons.append(
                     "involves a policy whose labels are all the same, and leaves out "
                     "how uncertain that still is"
+                )
+            if separated_contradicted:
+                reasons.append(
+                    "involves a policy whose labels contradict the declared design"
                 )
             lines.append(
                 f"No decision-ready winner: {scope} that excludes 0 "
@@ -1381,21 +1431,37 @@ class EstimationResult(BaseModel):
 
         ci_lower, ci_upper = self.confidence_interval()
         gates = self.gates
+        raw_gates = self.metadata.get("reliability_gates") or {}
         width = max(len(p) for p in policies)
         unverified = [p for p in self._transport_unverified() if p in policies]
 
         lines = [f"CJE Estimation Results (method: {self.method})"]
         for i, policy in enumerate(policies):
             gate = gates.get(policy)
+            # A map finding that did not gate a residual-corrected level is
+            # kept in the gate record as ``exemption`` plus ``notes``.
+            raw_gate = raw_gates.get(policy) if isinstance(raw_gates, dict) else None
+            exempt = (
+                gate is not None
+                and not gate.flagged
+                and isinstance(raw_gate, dict)
+                and raw_gate.get("exemption") == "residual_corrected"
+            )
             flag = ""
             if gate is not None and gate.flagged:
                 flag = "  [gate: FLAGGED]"
+            elif exempt:
+                flag = "  [corrected: map gates not applied]"
             if policy in unverified:
                 flag += f"  [{self._calibration_marker(policy)}]"
             lines.append(
                 f"  {policy:<{width}s}  {self.estimates[i]:.3f}  "
                 f"95% CI [{ci_lower[i]:.3f}, {ci_upper[i]:.3f}]{flag}"
             )
+            if exempt and isinstance(raw_gate, dict):
+                for note in raw_gate.get("notes") or []:
+                    lines.append(f"    note: {note}")
+        lines.extend(self._correction_check_lines())
         lines.extend(self._label_caveat_lines())
         # Say what an unverified calibration transfer means before any ranking.
         for policy in unverified:

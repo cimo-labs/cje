@@ -55,7 +55,7 @@ Use the installed version's own skill. `cje skill --reference` gives searchable 
    Feedback users chose to give (star ratings, thumbs, CSAT, complaints, tickets) is
    self-selected, even though nobody picked it and even when the user calls it ground truth.
    Do not attach it, do not run `analyze_dataset` on it to show "face value" numbers, and do not
-   invent propensities for it. CJE cannot detect this and still reports `GOOD`. If no
+   invent propensities for it. CJE often misses this and reports `GOOD`. If no
    probability-sampled labels remain, the verdict is "Undecided: the only labels are
    self-selected (<source>)"; the fix is a fresh random sample of each policy's responses,
    rated by assigned raters blind to the policy, replacing those labels, not adding to them.
@@ -309,7 +309,7 @@ sorted by name, not input order; `estimates`, `ci()` and integer indices follow 
 
 ```python
 status = results.diagnostics.overall_status          # GOOD | WARNING | CRITICAL
-refused = results.diagnostics.refuse_level_policies  # policies with the REFUSE-LEVEL badge
+refused = results.diagnostics.refuse_level_policies  # REFUSE-LEVEL, not label-corrected
 gates = results.metadata["reliability_gates"]        # {policy: {"flagged": bool, ...}}
 pols = results.target_policies                       # sorted by name, NOT your dict order
 cis = dict(zip(pols, results.ci()))                  # {policy: (lo, hi)}
@@ -330,7 +330,7 @@ labels, one judge, blind raters>". A demotion is never a decision, and `signific
 `overall_status` GOOD and unflagged gates mean the estimator's diagnostics passed, not that
 labels were random, one judge scored every row, or a decision is supported; never write "ready
 for decision" or "no data-quality problem" from them. Boundary cards are OK / CAUTION /
-REFUSE-LEVEL: a scalar badge never shows that a ranking survives, and a REFUSE-LEVEL policy gets
+REFUSE-LEVEL: a scalar badge never shows that a ranking survives, and a policy gated REFUSE-LEVEL gets
 no absolute quality number. In a calibrated run with a flagged gate, still surface the highest
 point estimate with its limitation adjacent and never substitute another policy (hard rules 1
 and 5 still apply). After a transport `FAIL`, base no

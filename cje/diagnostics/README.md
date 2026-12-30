@@ -88,7 +88,7 @@ Field groups:
 - **Identification**: `estimator_type` ("Direct"), `method` (`calibrated_direct` | `direct_oracle` | `naive_direct`, `_bootstrap` suffix when bootstrap inference ran), `policies`
 - **Sample counts**: `n_samples_total`, `n_samples_valid`, per-policy `n_samples_used`
 - **Results**: `estimates`, `standard_errors` (per-policy dicts)
-- **Status**: `status_per_policy` (`Status.WARNING` for a CAUTION coverage badge, `Status.CRITICAL` when the badge refuses level claims; the card→status ladder is canonical in `gates.py`)
+- **Status**: `status_per_policy` (`Status.WARNING` for a CAUTION coverage badge, `Status.CRITICAL` when the badge refuses level claims; the card→status ladder is canonical in `gates.py`; a card marked `applies_to_current_estimate: false` sets no status)
 - **Coverage badges**: `boundary_cards` — serialized per-policy `BoundaryCard` dicts, including the `oracle_s_range` they were graded against
 - **Calibration quality**: `calibration_rmse`, `calibration_coverage` (P(|pred − oracle| < 0.1)), `n_oracle_labels` (all None in naive/uncalibrated mode)
 
@@ -104,12 +104,20 @@ diagnostics = results.diagnostics
 if diagnostics.overall_status == Status.CRITICAL:
     print(diagnostics.summary())
 
-# Per-policy scalar-support badges: any REFUSE-LEVEL card means do NOT ship
-# level (absolute) claims for that policy. This check alone does not certify
-# rankings or residual transport.
+# Per-policy scalar-support badges: a REFUSE-LEVEL card whose
+# applies_to_current_estimate is true means do NOT ship level (absolute)
+# claims for that policy. A card with applies_to_current_estimate false (a
+# complete-oracle mean, or gate_exemption "residual_corrected") describes the
+# calibration map only; the reported level does not use it. This check alone
+# does not certify rankings or residual transport.
 if diagnostics.boundary_cards:
     for policy, card in diagnostics.boundary_cards.items():
-        print(f"{policy}: {card['status']} (out-of-range={card['out_of_range']:.1%})")
+        print(
+            f"{policy}: {card['status']} "
+            f"(out-of-range={card['out_of_range']:.1%}, "
+            f"applies={card.get('applies_to_current_estimate', True)}, "
+            f"exemption={card.get('gate_exemption')})"
+        )
 ```
 
 ## Status System and Gates
@@ -129,7 +137,7 @@ if diagnostics.boundary_cards:
 | `BOUNDARY_CARD_STATUS_TO_STATUS` | OK → GOOD, CAUTION / INCONCLUSIVE → WARNING, REFUSE-LEVEL → CRITICAL |
 | `TRANSPORT_STATUS_TO_STATUS` | PASS → GOOD, FAIL → CRITICAL, INCONCLUSIVE / NOT_GRADED → WARNING, NOT_CHECKED → GOOD (no probe supplied is informational, not a defect — the per-policy audit record still says NOT_CHECKED; `WARN` is legacy-only) |
 
-A CAUTION boundary card yields `Status.WARNING` for that policy; WARNING does not flag the policy or refuse level claims — only REFUSE-LEVEL (CRITICAL) does.
+A CAUTION boundary card yields `Status.WARNING` for that policy, unless its estimate is corrected by its own labels (`level_gate_scope`); WARNING does not flag the policy or refuse level claims — only REFUSE-LEVEL (CRITICAL) does.
 
 **Gate failures are loud but non-destructive**: estimates are still returned with warnings, CRITICAL statuses, and per-policy records in `result.metadata["reliability_gates"]` (`{"flagged", "refused", "refuse_level_claims", "reasons"}`). The `cje analyze` CLI keeps the highest point estimate visible and prints its `LIMITED` warning and diagnostics beside it.
 
@@ -143,7 +151,7 @@ Judge scores outside the oracle calibration range are the primary identification
 
 The returned `BoundaryCard` dataclass carries `status`, `out_of_range`, `saturation`, `partial_id_width` (a conservative partial-identification band under monotonicity), and a human-readable `note`.
 
-**Wiring**: `CalibratedDirectEstimator.estimate()` computes a card per policy automatically, grading each policy's fresh-draw judge scores against the oracle S-range the reward calibrator recorded at fit time. Cards land in `diagnostics.boundary_cards` and `result.metadata["boundary_cards"]`; for a calibrator-dependent point route, REFUSE-LEVEL triggers a loud warning, sets that policy's status to CRITICAL, and flags it in `result.metadata["reliability_gates"]` (`refuse_level_claims`). A fully observed `direct_oracle` estimate does not use the calibrator, so its card remains descriptive with `applies_to_current_estimate=false` and cannot gate that estimate.
+**Wiring**: `CalibratedDirectEstimator.estimate()` computes a card per policy automatically, grading each policy's fresh-draw judge scores against the oracle S-range the reward calibrator recorded at fit time. Cards land in `diagnostics.boundary_cards` and `result.metadata["boundary_cards"]`; for a calibrator-dependent point route, REFUSE-LEVEL triggers a loud warning, sets that policy's status to CRITICAL, and flags it in `result.metadata["reliability_gates"]` (`refuse_level_claims`). A fully observed `direct_oracle` estimate does not use the calibrator, so its card remains descriptive with `applies_to_current_estimate=false` and cannot gate that estimate. The same holds for a residual-corrected (`augmented`) estimate whose correction design check passes (`correction_design_check` and `level_gate_scope` in `gates.py`; thresholds `CORRECTION_EXEMPT_MIN_LABELLED_PROMPTS` and `CORRECTION_DESIGN_BALANCE_T`): the card gets `gate_exemption="residual_corrected"`, and the gate `exemption` and a note. `refuse_level_policies` and `validate()` leave out those exempt cards.
 
 **Fixing a REFUSE-LEVEL badge**: collect a probability sample of oracle labels that reaches the missing score range (random within judge-score strata; pass `label_design="known_propensity"` if rates differ), then re-run. The known-propensity interval uses only each row's inclusion probability: it matches rows labeled independently, and with a fixed number of labels per judge-score stratum it is valid and only slightly conservative (strata that predict the calibration residual make it more conservative; see [reference.md: Your own data](../../skills/cje/reference.md#your-own-data)). The warning names the range (in your judge's units from 0.9.2; on the internal 0–1 scale through 0.9.1), and the card's `oracle_s_range` gives it in your judge's units.
 
@@ -267,7 +275,7 @@ No pilot data yet? `simulate_variance_model(r2=...)` builds a variance model fro
 
 ## Common Issues
 
-**"REFUSE-LEVEL" badge** — a policy's judge scores fall outside the oracle calibration range. Collect oracle labels covering that range (the warning names it); don't ship absolute numbers for that policy meanwhile.
+**"REFUSE-LEVEL" badge** — a policy's judge scores fall outside the oracle calibration range. When the card applies to the reported estimate (`applies_to_current_estimate` true; the policy is flagged and the warning names the range), collect oracle labels covering that range and don't ship absolute numbers for that policy meanwhile. A card with `applies_to_current_estimate` false (a complete-oracle mean, or `gate_exemption` `"residual_corrected"`) describes the calibration map only: the policy's level is a complete-oracle mean or is residual-corrected by labels that passed the correction design check, so it can be reported with its interval.
 
 **Transport audit FAIL** — the calibrator doesn't hold on the probe group. Collect 100–200 target-group labels and re-run with the labels pooled in; escalate to a refit with covariates if decile residuals trend with score (see PLAYBOOK Sections 3 and 5).
 

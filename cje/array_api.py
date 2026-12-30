@@ -23,6 +23,11 @@ from scipy import stats
 from ._ids import id_strings
 from .calibration.flexible_calibrator import validate_oracle_labels
 from .calibration.judge import JudgeCalibrator
+from .diagnostics.gates import (
+    correction_caution,
+    correction_design_check,
+    level_gate_scope,
+)
 from .diagnostics.reward_boundary import boundary_card_dict
 from .diagnostics.robust_inference import (
     DirectEvalTable,
@@ -84,7 +89,11 @@ class CalibratedMeanResult:
             before requesting calibrator-dependent capabilities.
         diagnostics: Dict with calibration quality, the coverage badge
             (`boundary_card`), inference details, and `label_caveat`: why the
-            labels cannot support a normal interval, or None.
+            labels cannot support a normal interval, or None. Under partial
+            coverage it also holds `correction_check` (the residual correction's
+            design check); the badge has `applies_to_current_estimate` False when
+            that check passes, because the corrected level does not depend on
+            the calibration map.
     """
 
     estimate: float
@@ -667,8 +676,30 @@ def calibrated_mean_ci(
             ),
         },
     }
+    # Partial coverage always takes the representative augmented route, so the
+    # badge gates the level only when the correction design check fails
+    # (level_gate_scope). The estimate and interval do not depend on this.
+    check = correction_design_check(
+        judge,
+        mask,
+        cluster_strings,
+        "representative",
+        labelled_outcomes_constant=len(np.unique(np.round(labels[mask], 6))) == 1,
+    )
+    diagnostics["correction_check"] = check
+    caution = correction_caution(None, check)
+    if caution:
+        logger.warning(caution)
+    # A REFUSE-LEVEL badge always applies here: the calibrator and the correction
+    # use the same labels, so neither has seen the rows it points at.
     boundary = boundary_card_dict(calibrator, judge, rewards)
     if boundary is not None:
+        applies, scope = level_gate_scope(
+            "augmented", check, str(boundary.get("status"))
+        )
+        boundary["applies_to_current_estimate"] = applies
+        if scope == "residual_corrected":
+            boundary["gate_exemption"] = scope
         diagnostics["boundary_card"] = boundary
 
     labels_nan = np.where(mask, labels, np.nan)

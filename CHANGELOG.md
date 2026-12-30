@@ -17,6 +17,12 @@
   "0.000, 95% CI [0.000, 0.000]" with no caveat in the summary. The counts are
   in `metadata["point_estimator"]["rare_outcome_counts"]`, and such a policy's
   status is now at least `warning`.
+- `metadata["correction_checks"][policy]` for every augmented policy, and
+  `diagnostics["correction_check"]` in `calibrated_mean_ci`: `passed`, `failed`
+  and the numbers behind them. `cje.diagnostics.gates` exposes
+  `correction_design_check`, `level_gate_scope` and the thresholds
+  `CORRECTION_EXEMPT_MIN_LABELLED_PROMPTS` (20) and
+  `CORRECTION_DESIGN_BALANCE_T` (3.0).
 
 ### Changed
 
@@ -53,6 +59,39 @@
   raise. In a record, a blank `prompt_id` counts as missing: the id comes from
   the `prompt` text. With neither, an evaluation record is invalid and a
   calibration record gets an id of its own. `cje validate` follows the same rule.
+- **A policy corrected by its own labels is no longer graded on its calibration
+  map.** The score-support badge (`CAUTION`, `REFUSE-LEVEL`) and a transport
+  `FAIL` describe the map, and an `augmented` estimate does not rest on it. The
+  badge also counted calibrated scores near 0 and 1, which is what a good judge
+  of a yes/no outcome produces: in simulations with 100 labels, 79% of runs with
+  a strong judge read `Status: warning`, against 27% with a medium one and 45%
+  with pure noise, with the same interval coverage. Such a policy is now exempt
+  when its labels pass a design check: at least 20 effective labelled prompts
+  (and, under known propensities, a design effective sample size of at least
+  20), labelled outcomes that are not all identical, no unlabelled row declared
+  at propensity 1, and judge scores on the labelled rows that match the policy's
+  under the declared design. A `REFUSE-LEVEL` or `FAIL` is lifted only if, in
+  addition, fewer than 5% of the policy's scores lie beyond its own labelled
+  ones. The badge and audit stay in the record, marked
+  `applies_to_current_estimate: false` and
+  `gate_exemption: "residual_corrected"`, and `summary()` notes a lifted
+  `REFUSE-LEVEL` or `FAIL`. Policies that fail the check, and every other route,
+  keep the gates as before. Saved results replay the gates they were saved with.
+  Estimates and intervals do not change, but `best_policy()` can now name a
+  policy that a gate used to demote.
+- **Labels that contradict the declared design now show.** Label propensities
+  the data rule out were accepted silently. In a simulation with uneven
+  sampling, declaring 1.0 for every row gave 0.642 for a true 0.500, and 10% of
+  95% intervals covered. When unlabelled rows are declared at propensity 1, the
+  labelled rows do not look like the declared sample, or a few rare, heavily
+  weighted rows leave a design effective sample size below 20, CJE logs a
+  warning, prints a line in `summary()`, sets the policy's status to at least
+  `warning`, and `best_policy()` is not `decision_ready` when that policy is in
+  the comparison. `calibrated_mean_ci` logs the same warning. The check can only
+  find fault: it catches labels strongly selected by judge score, but often
+  misses a mild tilt and never sees selection unrelated to the score.
+- When a leader keeps a failed gate, `best_policy().decision_note` says what its
+  labels lack. It used to suggest re-running without the failed audit.
 - The package links, PLAYBOOK, estimator README and demo notebook point to
   GitHub, arXiv and eddielandesberg.com. cimolabs.com has been retired and
   forwards there.

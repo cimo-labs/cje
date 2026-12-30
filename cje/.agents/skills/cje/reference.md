@@ -90,8 +90,10 @@ Through 0.9.1 records reject `NaN`; from 0.9.2 a `NaN` label is read as unlabele
   oversampled some score ranges), pass `label_design="known_propensity",
   label_propensities={policy: probs, ...}`: for every policy in the call, an inclusion
   probability in (0, 1] for every row in input order, labeled or not. Otherwise the estimate and
-  its interval can be biased, with no warning. Never hand-pick responses to label; CJE cannot
-  detect it. Label-rate parity across judge-score groups is descriptive only. Provenance
+  its interval can be biased. CJE warns only when the labeled rows' judge scores clearly do not
+  fit the declared design (`metadata["correction_checks"]`); no warning is not evidence that
+  the labels are random, so never hand-pick responses. Label-rate parity across judge-score
+  groups is descriptive only. Provenance
   comes from the assignment protocol and recorded design probabilities.
 - **Known-propensity intervals.** The interval uses only each row's inclusion probability, so it
   matches independent labeling (each row by its own draw at its probability, as in Bernoulli or
@@ -382,7 +384,7 @@ fallback), never by this parameter; its only observable effect is which name lan
   test, so `decision_ready=True` can sit next to a BH `p_adjusted` above 0.05. Results saved
   before 0.9.2, or built by calling an estimator directly, are never decision-ready
 - `.calibrator` → fitted calibrator when calibration is required; complete oracle coverage may return `None`
-- `.metadata["transport_audits"]` → per-policy PASS / FAIL / INCONCLUSIVE / NOT_GRADED / NOT_CHECKED records when using `TransportAuditConfig`; FAIL adds a hard result gate only when the current estimate depends on that calibrator
+- `.metadata["transport_audits"]` → per-policy PASS / FAIL / INCONCLUSIVE / NOT_GRADED / NOT_CHECKED records when using `TransportAuditConfig`; FAIL adds a hard result gate only when the current estimate depends on that calibrator: plug-in routes, or an augmented route whose `metadata["correction_checks"][policy]` did not pass or whose own labels miss 5% or more of its judge scores (`outside_label_range`). Complete-oracle policies and other corrected ones are exempt. An exempt augmented record carries `applies_to_current_estimate: false` and `gate_exemption: "residual_corrected"`, and its gate `exemption` and a note
 - `.summary()` → compact text report (per-policy estimate + 95% CI + gate flags, best-policy line).
   From 0.9.2, with two or more policies, it adds each pair as `a - b: +0.038  95% CI [-0.027,
   +0.102]  p=0.22` (unadjusted; a BH note with three or more policies), "No reliable winner:
@@ -840,8 +842,10 @@ randomly sampled, so exit 0 does not mean the design is sound.
 | Signal | Values | What to tell the user |
 |---|---|---|
 | `overall_status` | GOOD / WARNING / CRITICAL | CRITICAL: results shipped with explicit caveats only. GOOD: the estimator's diagnostics passed; it does not cover how labels were chosen, whether one judge scored every row, or decision readiness (`best_policy().decision_ready`) |
-| Boundary card | OK / CAUTION / REFUSE-LEVEL | Scalar score-range support only. REFUSE-LEVEL: no absolute level claim from this fit; it does not establish ranking validity |
+| Boundary card | OK / CAUTION / REFUSE-LEVEL | Scalar score-range support only. REFUSE-LEVEL: no absolute level claim from this fit; it does not establish ranking validity. A card with `applies_to_current_estimate: false` describes the map, not the reported (complete-oracle or residual-corrected) level |
 | `reliability_gates[p]["flagged"]` | bool | Calibrated runs: surface the point estimate with the limitation; do not substitute another policy silently. A `naive_direct` run is blocked (SKILL.md hard rule 1) |
+| `reliability_gates[p]["notes"]` / `["exemption"]` | list / `"residual_corrected"` | A map finding that did not gate the corrected level. Report it as evidence about the map, not about the corrected estimate |
+| `correction_checks[p]` | `passed`, `failed`, `effective_labelled_prompts`, `design_effective_n`, `unlabelled_certain_rows`, `outside_label_range`, `balance_t` | Whether a policy's own labels look like the declared random sample. `unlabelled_rows_declared_certain`, `labelled_rows_unbalanced` and (with uneven propensities) `low_design_effective_n` print a line in `summary()`, set WARNING and block `decision_ready`: fix the declared design or draw a random sample before reporting the estimate. Any failure keeps the map gates |
 | Transport `status` | PASS / FAIL / INCONCLUSIVE / NOT_GRADED / NOT_CHECKED | Equivalence verdict for the declared residual margin; interpret only for the audited population and family. NOT_CHECKED = no probe was supplied for that policy; never treat it as a pass. It does not matter for a policy corrected by its own random labels (route `augmented` or `direct_oracle` in `metadata["point_estimator"]["routes"]`; do not infer it from an empty `transport_unverified`, which is also empty when no calibrator was fit), even where `diagnostics.summary()` still prints it: say "not needed: its estimate is corrected by its own random labels" |
 | `Calibration RMSE`, `Calibration coverage (±t)` in `diagnostics.summary()` | numbers | Per-response fit of the calibrated judge to the oracle labels on labeled rows: RMSE in label units, and the share within ±t. They describe single-response prediction noise; they are not the coverage of the 95% interval and do not by themselves gate the estimate. Leave them out of the user's report unless asked |
 
