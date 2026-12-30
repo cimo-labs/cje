@@ -141,6 +141,32 @@ future independent units, pilot SDs and known shares. Pass `available_fail` and
 reviews per stratum. Finding 39 failures takes about 3,900
 scored prompts in expectation at this traffic mix. [Binary review planning](https://github.com/cimo-labs/cje/blob/v0.11.0/guides/evaluation-planning.md#plan-reviews-of-a-binary-judge)
 
+### Rare yes/no outcomes
+
+Use `stratified_rate_ci` when the outcome is 0/1 and few positives are expected, with
+reviews drawn at random within strata such as a scanner's flagged and unflagged rows.
+Pass every row, with NaN or None where nobody reviewed. Calibrated intervals take their
+width from the variation among labels, so they are too narrow when a stratum's reviews
+contain no positive. `analyze_dataset` and `calibrated_mean_ci` warn below five.
+
+```python
+from cje import rate_difference_ci, stratified_rate_ci
+
+flag = [True] * 60 + [False] * 940
+baseline = stratified_rate_ci(
+    [1] * 10 + [0] * 40 + [None] * 10 + [0] * 150 + [None] * 790, flag
+)
+candidate = stratified_rate_ci(
+    [1] * 30 + [0] * 20 + [None] * 10 + [1] * 6 + [0] * 144 + [None] * 790, flag
+)
+print(baseline.summary())
+print(rate_difference_ci(candidate, baseline))
+```
+
+Report the interval, never estimate ± SE. One row per independent unit. Most reviews
+belong on unflagged rows, where the misses are.
+[Rare outcomes](https://github.com/cimo-labs/cje/blob/main/guides/rare-outcomes.md)
+
 ### Weighted paired audit of a finite frame
 
 Use `weighted_paired_audit` for a single predeclared look at an enumerable frame. It

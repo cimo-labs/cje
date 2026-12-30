@@ -1313,6 +1313,12 @@ class EstimationResult(BaseModel):
                 f"  {policy:<{width}s}  {self.estimates[i]:.3f}  "
                 f"95% CI [{ci_lower[i]:.3f}, {ci_upper[i]:.3f}]{flag}"
             )
+        from ..diagnostics.robust_inference import rare_outcome_note
+
+        counts = self.metadata.get("point_estimator", {}).get("rare_outcome_counts")
+        for policy, count in zip(policies, counts or []):
+            if count is not None:
+                lines.append(f"  {policy}: {rare_outcome_note(count)}.")
         # Say what an unverified calibration transfer means before any ranking.
         for policy in unverified:
             lines.append(self._borrowed_calibration_line(policy))
