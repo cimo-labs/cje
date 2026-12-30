@@ -145,7 +145,7 @@ def level_gate_scope(
     ``"augmented"`` (residual-corrected) level does not either when its
     correction design check passed: ``(False, "residual_corrected")``. Every
     other policy, including an augmented one whose check failed or was not
-    recorded, keeps the gates exactly as in 0.9.1: ``(True, None)``.
+    recorded, keeps the map's gates in full: ``(True, None)``.
     """
     if route == "direct_oracle":
         return False, "direct_oracle"
@@ -439,6 +439,28 @@ def correction_caution(
         + " ".join(sentences)
         + " Calibration-map gates still apply to this policy."
     )
+
+
+def correction_check_line(check: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """One short ``summary()`` clause for what ``correction_caution`` warns about."""
+    failed = list((check or {}).get("failed") or [])
+    parts: List[str] = []
+    if check is not None and "unlabelled_rows_declared_certain" in failed:
+        parts.append(_certain_text(check))
+    if check is not None and "labelled_rows_unbalanced" in failed:
+        parts.append(
+            f"its labelled rows do not look like a {_design_words(check)} sample "
+            "of its rows"
+        )
+    if check is not None and "low_design_effective_n" in failed:
+        parts.append(
+            "its declared label propensities give a design effective sample size "
+            f"of {float(check.get('design_effective_n') or 0.0):.1f} "
+            f"(< {CORRECTION_EXEMPT_MIN_LABELLED_PROMPTS})"
+        )
+    if not parts:
+        return None
+    return "; ".join(parts) + ", so the estimate can be off by more than its CI says"
 
 
 # Planning re-runs the estimator on many subsamples only to measure standard

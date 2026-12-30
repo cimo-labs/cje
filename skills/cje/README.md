@@ -9,25 +9,43 @@ Planning is optional; its power estimates are projections under explicit assumpt
 
 ## Install
 
+Install on Python 3.10–3.13. Run these commands with the interpreter that will analyze the
+data so the instructions match the installed package.
+
+```bash
+python -m pip install -U "cje-eval>=0.11.0"
+python -m cje --version
+python -m cje skill               # prints SKILL.md
+python -m cje skill --reference   # prints reference.md
+python -m cje skill --path        # prints the folder holding both
+```
+
 **Agents with a skills directory** (Claude Code and compatible): copy both files into it.
 
 ```bash
-# Claude Code, all projects
-mkdir -p ~/.claude/skills/cje
-curl -fsSL https://raw.githubusercontent.com/cimo-labs/cje/main/skills/cje/SKILL.md -o ~/.claude/skills/cje/SKILL.md
-curl -fsSL https://raw.githubusercontent.com/cimo-labs/cje/main/skills/cje/reference.md -o ~/.claude/skills/cje/reference.md
-
-# Claude Code, one project (from a checkout of this repo)
-mkdir -p .claude/skills
-cp -r skills/cje .claude/skills/
+# For one project use .claude/skills/cje instead.
+skill_dir=~/.claude/skills/cje
+mkdir -p "$skill_dir"
+python -m cje skill > "$skill_dir/SKILL.md"
+python -m cje skill --reference > "$skill_dir/reference.md"
 ```
 
-**Any other agent**: no install needed — paste this into the conversation:
+**Any other agent**: install the package as above (or let the agent do it), then paste this into the conversation, filling in the brackets:
 
 ```text
-Read https://raw.githubusercontent.com/cimo-labs/cje/main/skills/cje/SKILL.md,
-then use CJE to compare the policies in my eval data.
+Record `python -m cje --version`. Read the full `python -m cje skill` and
+`python -m cje skill --reference` from that interpreter and follow the skill's stop checks.
+Use [file paths or in-memory records]. Compare [candidate minus baseline] on [outcome and scale].
+The target frame is [eligible prompts or documents, including any missing scores or labels].
+Historical calibration labels were selected by [mechanism and known rates, if used].
+Current traffic and human reviews were selected by [mechanism and known rates at each stage,
+or unknown]. Our prespecified decision margin is [gap in outcome units, or none].
 ```
+
+For a worked example, follow the guide that matches how the data were collected.
+[Weighted paired audits](../../guides/weighted-paired-audit.md) ·
+[Binary judge review budgets](../../guides/evaluation-planning.md#plan-reviews-of-a-binary-judge) ·
+[Rater panels and missing outcomes](../../guides/rater-and-missing-outcomes.md)
 
 ## Plan an evaluation
 

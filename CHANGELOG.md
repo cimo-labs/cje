@@ -2,84 +2,470 @@
 
 ## [Unreleased]
 
+Estimates, standard errors and intervals are unchanged.
+
 ### Changed
 
-- **Calibration-map gates spare residual-corrected estimates whose labels pass
-  a design check.** A residual-transport `FAIL` and the score-support badge
-  (`REFUSE-LEVEL`, boundary card) describe the calibration map, but 0.9.1
-  applied them to every policy whose route was not `direct_oracle`. An
-  augmented policy, whose level is already residual-corrected by its own
-  labels, was marked `CRITICAL`, had `refuse_level_claims` set and was dropped
-  from `best_policy()`, contrary to `guides/audit-correction.md` and the
-  skill. In one reproduction (on 0.9.0, whose gating 0.9.1 keeps) the
-  corrected estimate 0.635 [0.616, 0.655] covered the truth 0.641, yet
-  `best_policy()` returned the base policy at 0.490. An `augmented` policy is
-  now exempt from these two gates when its correction design check passes: at
-  least 20 *effective* labelled prompts (Kish count over prompts of the
-  inverse-propensity weights), under known propensities a design effective
-  sample size `N^2 / sum(1/p)` of at least 20 and no unlabelled row declared
-  at propensity 1, labelled outcomes that are not all identical, and
-  judge-score balance under the declared design (the Horvitz-Thompson weighted
-  labelled rows reproduce the policy's judge-score mean and spread, and under
-  known propensities its row count, within 3 prompt-cluster standard errors,
-  each at least the standard error the declared design implies for the judge
-  score, which is observed on every row). An exempt policy keeps its audit
-  record and badge, with `applies_to_current_estimate: false` and
-  `gate_exemption: "residual_corrected"`. Its gate is not flagged and carries
-  `exemption` and a note; `summary()` marks it `[corrected: map gates not
-  applied]` and prints the note; the winner's limitation (`summary()` and the
-  CLI) reads `residual transport FAIL (calibration map only; estimate
-  residual-corrected)`; a `REFUSE-LEVEL` badge logs at INFO instead of
-  WARNING, and its `CAUTION` or `INCONCLUSIVE` badge no longer sets WARNING,
-  as for `direct_oracle`. `DirectDiagnostics.refuse_level_policies` and
-  `validate()` leave exempt cards out. `metadata["transport_status"]` still
-  reports the worst audit state, including a lifted `FAIL`.
-  `calibrated_mean_ci` scopes its badge warning the same way; its estimate and
-  interval are unchanged. Under partial coverage it now also runs the design
-  check: its badge gains `applies_to_current_estimate` (and `gate_exemption`
-  when the check passes), and a failed check can log the new design WARNING
-  below, worded without a policy name.
-- **Every other policy is unchanged.** Plug-in routes (`plug_in`,
-  `plug_in_targeted_unknown`), `direct_oracle`, `no_data`, and augmented
-  policies whose design check fails keep 0.9.1's gates, statuses, reasons,
-  summary text and estimates exactly. The check is a falsification test: it
-  catches labels selected by judge score (the top, bottom, a band or the tails
-  were caught in every simulated run at 20 or more labels) and propensities
-  declared constant when selection depended on the score. It cannot see
-  selection unrelated to the score, misses mild score tilts, and does not
-  balance calibrator covariates. In simulations of random representative
-  labels it failed at most 0.5% of the time per policy (continuous, Likert and
-  binary judges, including pass/fail scores with 3-10% failures; 1, 2 or 4
-  draws per prompt; 20-60 labels), and under correctly declared known
-  propensities 0.1-2% (median 0.55%); a false failure keeps 0.9.1 gating for
-  that policy and logs the design WARNING. Transport probes are handled as in
-  0.9.1, including the `ValueError` for a probe that carries a calibration
-  row's `(source_id, row_id)` or `observation_id`. Saved results replay the
-  gates they were saved with: corrected policies saved by 0.9.1 stay flagged
-  until re-run.
+- **A policy corrected by its own labels is no longer graded on its calibration
+  map.** The score-support badge (`CAUTION`, `REFUSE-LEVEL`) and a transport
+  `FAIL` describe the map, and an `augmented` estimate does not rest on it. The
+  badge also counted calibrated scores near 0 and 1, which is what a good judge
+  of a yes/no outcome produces: in simulations with 100 labels, 79% of runs with
+  a strong judge read `Status: warning`, against 27% with a medium one and 45%
+  with pure noise, with the same interval coverage. Such a policy is now exempt
+  when its labels pass a design check: at least 20 effective labelled prompts
+  (and, under known propensities, a design effective sample size of at least
+  20), labelled outcomes that are not all identical, no unlabelled row declared
+  at propensity 1, and judge scores on the labelled rows that match the policy's
+  under the declared design. The badge and audit stay in the record, marked
+  `applies_to_current_estimate: false` and
+  `gate_exemption: "residual_corrected"`, and `summary()` notes a lifted
+  `REFUSE-LEVEL` or `FAIL`. Policies that fail the check, and every other route,
+  keep the gates as before. Saved results replay the gates they were saved with.
+- **Labels that contradict the declared design now show.** Label propensities
+  the data rule out were accepted silently. In a simulation with uneven
+  sampling, declaring 1.0 for every row gave 0.642 for a true 0.500, and 10% of
+  95% intervals covered. When unlabelled rows are declared at propensity 1, the
+  labelled rows do not look like the declared sample, or the known-propensity
+  design effective sample size is below 20, CJE logs a warning, prints a line in
+  `summary()` and sets the policy's status to at least `warning`.
+  `calibrated_mean_ci` logs the same warning. The check is a falsification test:
+  it catches labels chosen by judge score, not selection unrelated to the score.
+- The package links, PLAYBOOK, estimator README and demo notebook point to
+  GitHub, arXiv and eddielandesberg.com. cimolabs.com has been retired and
+  forwards there.
 
 ### Added
 
-- `metadata["correction_checks"][policy]` for every augmented policy
-  (`design`, `labelled_prompts`, `effective_labelled_prompts`,
-  `design_effective_n`, `unlabelled_certain_rows`, `balance_t`, `passed`,
-  `failed`), and under partial coverage `diagnostics["correction_check"]` in
-  `calibrated_mean_ci`, whose badge now records `applies_to_current_estimate`.
-- A WARNING when a correction's labelled rows do not match the declared
-  design (`labelled_rows_unbalanced`), its known-propensity design effective
-  sample size is below 20 (`low_design_effective_n`), or unlabelled rows are
-  declared at propensity 1 (`unlabelled_rows_declared_certain`; propensity 1
-  means "always labelled", not "no reweighting"). It is logged with or
-  without a map finding and changes no gate, status or summary.
-  `calibrated_mean_ci` logs it under partial coverage, starting `Residual
-  correction:` and ending with the coverage badge rather than policy gates.
-  Planning's variance measurement (`fit_variance_model`,
-  `simulate_variance_model`) does not log it for each subsample it
-  re-estimates; `fit_variance_model` keeps its once-per-pilot KS
-  score-balance check.
-- `cje.diagnostics.gates.correction_design_check` and `level_gate_scope`, with
-  the thresholds `CORRECTION_EXEMPT_MIN_LABELLED_PROMPTS` (20) and
+- `metadata["correction_checks"][policy]` for every augmented policy, and
+  `diagnostics["correction_check"]` in `calibrated_mean_ci`: `passed`, `failed`
+  and the numbers behind them. `cje.diagnostics.gates` exposes
+  `correction_design_check`, `level_gate_scope` and the thresholds
+  `CORRECTION_EXEMPT_MIN_LABELLED_PROMPTS` (20) and
   `CORRECTION_DESIGN_BALANCE_T` (3.0).
+
+## [0.11.0] - 2026-11-24
+
+Adds `compare_judges`. No existing default or output changes.
+
+### Added
+
+- **`compare_judges` compares several judges against one oracle on the same
+  labelled rows (issue #71).** Each judge gets its own cross-fitted
+  `JudgeCalibrator` on folds shared by every judge. `table` reports per judge
+  the labelled rows and prompt clusters, the selected mode, out-of-fold RMSE,
+  out-of-fold R² pooled and within policy, `Var(f)` and `Var(Y - f)`, and
+  their prompt-clustered versions with the covariance term. `pairwise`
+  reports each judge against a reference: the differences in within-policy
+  R² and RMSE, the label multiplier (labelled rows the reference needs per
+  labelled row of the judge, plentiful unlabelled rows), and, with
+  `n_unlabeled`, the finite-N variance ratio and multiplier. The multipliers
+  treat prompts, not rows, as independent: with one labelled row per prompt
+  the plentiful-row multiplier is `(1 - R²_ref) / (1 - R²_J)`, and with
+  several labelled draws per prompt it accounts for judge errors shared
+  within a prompt (in simulations with four labelled draws per prompt the
+  row-level ratio understated the reference's label need by 20% to about
+  90%). The table's out-of-fold R² describes a calibrator fitted on about
+  (K-1)/K of the labels, so it runs slightly low and its interval can
+  under-cover the full-data value; the differences between judges and the
+  multiplier are unaffected. With
+  `n_unlabeled`, a warning fires when labelled rows per policy differ by more
+  than 1.5 times, since the finite-N fields use their mean. Intervals come
+  from a paired prompt-cluster bootstrap (positive Exp(1) weights shared by
+  every judge) that refits each judge in every replicate. Representative
+  labels only; judges keep their own score scales (`judge_scales` checks a
+  declared range). Additive: no existing default or output changes. See
+  `guides/comparing-judges.md`.
+
+## [0.10.2] - 2026-11-24
+
+Input fixes and documentation from a review of 0.10.0. Estimates change only
+for a DataFrame `calibration_data` with blank identity cells, which now gives
+the same results as the same records.
+
+### Fixed
+
+- **A DataFrame passed as `calibration_data` now reads like the same records.**
+  Blank cells (NaN, None, pandas NA) were kept as values, so a table built
+  from records with an optional `prompt_id` put every row without one into a
+  single cluster named "nan". In one example the standard errors tripled
+  (0.034 to 0.108) with identical estimates; with partial `row_id` or
+  `response` columns the load raised or, with `on_invalid="drop"`, dropped
+  most rows. Blank cells are now treated as absent fields, as in the records
+  and the JSONL file.
+- NumPy booleans (`np.True_`) as judge scores or oracle labels are rejected
+  like Python booleans instead of being read as 1.0 and 0.0.
+- `weighted_paired_audit` rejects text in `predictions` or `outcomes`
+  (previously `"1"` was silently converted) and cluster ids that mix strings
+  and integers, where `1` and `"1"` named different clusters.
+
+### Documentation
+
+- `weighted_paired_audit`: the interval's width is fixed by the design
+  probabilities, target masses and declared bounds. A better predictor reduces
+  the estimate's variance but never narrows the reported interval; with few
+  reviews it falls back toward the identification bounds. The guide and
+  docstring now say so (the docstring said "observed" bounds; they are the
+  declared ones).
+- The transport sensitivity shift (0.10.0) is in outcome-minus-prediction
+  residual units: the estimate plus `point_shift` equals the margin. The agent
+  skill now says the shift measures fragility only and is never a reason to
+  name a winner or a lean (hard rule 5).
+
+## [0.10.1] - 2026-11-22
+
+- The bundled agent skill now routes binary review planning, finite-frame paired audits, historical fit weights, and transport sensitivity from its first page. The four-label calibration minimum applies to fitting a judge. A fully observed finite frame can be summarized directly.
+- The installed reference includes offline examples and distinguishes fixed review quotas, historical selection probabilities, and target traffic masses. The README, playbook and agent installation instructions describe the same sampling designs.
+
+## [0.10.0] - 2026-11-22
+
+### Calibration data and interpretation
+
+- `analyze_dataset(calibration_data=...)` accepts a separate sequence of records or a pandas DataFrame. It uses the same field, scale, identity, and overlap checks as an external JSONL file.
+- For an exclusively external calibration fit, `calibration_weight_field` supplies positive relative fit weights for the labeled rows. Current audit-label inclusion probabilities and the target traffic mix have separate meanings.
+- For paired calibrated contrasts that depend on unverified transport, `compare_policies` reports the signed change in differential calibration error needed to reach zero or a supplied `sensitivity_margin`. It reports a separate threshold for the conditional interval. Existing audit and decision gates still apply.
+
+### Sampling and planning
+
+- `weighted_paired_audit` estimates a prespecified bounded paired outcome on a known finite cluster frame sampled in two Bernoulli stages. It accepts known traffic and conditional human-review probabilities and optional fixed target masses. Its conservative fixed-look interval uses the sampling design and known outcome support. The result also reports the observed-label identification bounds, coverage of target mass, and effective counts. On a sparse WMT replay, sampling intervals averaged 48.9 percentage points wide.
+- `plan_binary_reviews` allocates an equal-cost review budget across judge failures and passes. It sizes for a human outcome mean or binary calibration slope, accommodates available cluster counts, and can seek a target standard error.
+- The two-stage calibrator now reuses the spline predictions within each training fold. A parity run across tied scores, numeric covariates, unequal weights, and small-fold fallbacks reproduced the original predictions exactly.
+
+## [0.9.4] - 2026-11-02
+
+A fix to auto calibration mode on tied judge scores, a corrected per-stratum
+standard error in the docs, and two new examples. The API is unchanged from
+0.9.3; estimates change only on data whose tied scores straddled the cuts
+auto mode uses to compare fits (details below).
+
+### Fixed
+
+- **Auto calibration mode no longer depends on the order of tied judge
+  scores.** Auto mode compares the monotone and two-stage fits in the low, mid
+  and high thirds of the judge scores. The thirds were cut from an unstable
+  sort, so when a block of tied scores straddled a cut, which of its rows fell
+  on each side, and sometimes the selected mode, depended on the row order and
+  the platform's sort. On the shipped Arena sample (the core demo's analysis,
+  350 labels, 11 distinct scores), shuffling the rows changed the selected
+  mode in 4 of 60 orders tested, which moved `unhelpful` from 0.519 to 0.452,
+  its difference from `base` from -0.236 to -0.304, and its boundary card from
+  OK to CAUTION. Each block of tied scores now goes wholly to the third that
+  holds the middle of its ranks, and all 60 orders give the published numbers.
+  Without ties, or when no block straddles a cut, the split is unchanged. With
+  few distinct scores the thirds can be uneven or empty; an empty third is
+  skipped, so "two-stage better in two regions" can mean better in every
+  non-empty region. The core demo notebook, `examples/audit_correction.py` and
+  the planning notebook's default run give the same numbers; its optional
+  pilot refinement moves slightly (production configuration: σ²_eval 0.0109 to
+  0.0114, recommended oracle fraction 53% to 52%). In a 600-analysis study on
+  Arena-derived data (15 to 16 distinct judge scores, 60 labels per policy),
+  27 analyses changed, by up to 0.024 in an estimate, with summary bias and
+  RMSE within 0.001 and coverage within 0.01 of before.
+
+### Documentation
+
+- **What the `known_propensity` interval assumes.** It uses only each row's
+  inclusion probability, so it matches independent labeling (simulated 95%
+  intervals covered about 94% with about 100 labels) and is conservative with
+  a fixed number of labels per stratum: slightly with judge-score strata,
+  where the docs now say to keep it, and more with strata that predict the
+  calibration residual. In simulations it was 1.1 to 1.4 times as wide as the
+  actual error called for with a noisy pre-labelling flag for the residual's
+  sign, and 1.6 to 3 times with strata built from the residual itself (an
+  extreme case). `reference.md` and the interface and diagnostics READMEs say
+  so, and point fixed-count designs with residual-predictive strata to the
+  per-stratum analysis.
+- **The per-stratum recipe's standard error now includes the variance of the
+  stratum shares.** With shares `W_h = N_h / N` counted from the evaluation
+  rows, `sqrt(sum_h W_h^2 SE_h^2)` (documented since 0.9.1) leaves out
+  `sum_h W_h (mu_h - mu)^2 / N`, and simulated 95% intervals with judge-score
+  strata covered as little as 77%. The `calibrated_mean_ci` docstring and
+  `reference.md` give the full formula; leave the term out only with known
+  population shares.
+- New seeded slow tests check the `known_propensity` interval's coverage and
+  its standard error against the actual error under independent and
+  fixed-count labeling, with judge-score and residual strata, and the
+  per-stratum recipe's coverage.
+
+### Added
+
+- **Label-selection sensitivity example** (`examples/label_selection/`,
+  `examples/label_selection_sensitivity.ipynb`; contributed by Baixin Guo,
+  #88). An offline notebook and runner showing how the choice of which rows
+  get oracle labels biases estimates at a fixed budget of 60 labels per
+  policy, on a pool derived from the Arena responses. With flagged-only labels
+  that differ by policy, the paired interval lies below zero in all 100
+  repetitions (true difference +0.009) and `compare_policies` reports it
+  significant with no gate flagged. Random labels stay valid, and
+  `known_propensity` does too, about twice as wide as needed with these
+  residual-built strata.
+- **ODSC AI West 2026 workshop lab** (`examples/workshops/odsc-2026/`). A
+  hands-on calibration lab on public SummEval / G-Eval data, with Colab and
+  local routes and an agent path. It stays pinned to `cje-eval==0.9.3`, the
+  version it was presented and checked on.
+
+## [0.9.3] - 2026-10-18
+
+Agent skill text only. The library, its API, estimates and output are
+unchanged from 0.9.2.
+
+We pointed coding agents at `cje skill` with realistic requests and synthetic
+data whose ground truth they could not see (8 scenarios, 3 agent models).
+Agents computed CJE's numbers correctly every time. Their mistakes were in
+what they reported and in checks only the user's data can answer. On
+0.9.2, two of 24 runs led the simulated user to ship the wrong system (a
+judge-only prompt sweep). Across 33 validation runs of this text and its
+near-final draft, on the same scenarios plus a new one, none did, and none
+reached a wrong conclusion.
+
+### Changed
+
+- **No labels means no answer (hard rule 1).** With judge scores only, or
+  fewer than 4 labeled prompt clusters, the verdict is "Blocked" and the
+  report carries no number from the `naive_direct` run, in any framing.
+  Agents had ranked a judge-only prompt sweep "for context" and offered the
+  judge's favourite as a fallback pick; in the test it was truly 5th of 6.
+- **Self-selected feedback is not a label (hard rule 2).** Star ratings,
+  thumbs, CSAT, complaints and tickets are named as self-selected, even
+  when the user calls them ground truth. The verdict is "Undecided: the
+  only labels are self-selected", and the fix is a fresh random sample.
+  An outcome recorded for every response is not self-selected. Reshaping
+  now includes a label-rate check by judge-score quintile within each
+  policy.
+- **Check judge identity (hard rule 3).** For scores the user hands over,
+  tabulate any judge model, version or rubric column by policy; a mix that
+  is uneven by policy is a blocker in the verdict line, an even mix a stated
+  limitation. CJE does not read such a column.
+- **No tie or cost wording (hard rule 4).** Saying or implying the policies
+  are equal, close, tied, comparable or within noise is banned in every
+  section, as is narrating which policy the point estimate favours; no cost
+  or latency tiebreak unless the paired CI sits inside a margin declared
+  before the results. Agents state both bounds of
+  the paired CI in the user's units and size the labels that would settle
+  it.
+- **Borrowed calibration (hard rule 5)** gets a write-instead template, a
+  guard against sizing new labels on the borrowed difference, and the note
+  that any own labels remove the borrowed flag while about 20 are a floor,
+  not a precision target.
+- **Reporting.** The verdict comes first and has templates for blocked,
+  self-selected and mixed-judge cases. A user's ship threshold is compared
+  with the paired CI. Differences are reported as candidate minus baseline.
+  Status codes get one plain-language gloss. A flagged gate has its own
+  verdict line, and a boundary flag says where to add random labels. A
+  rough label-count formula covers runs where every policy already has
+  labels.
+- **Status is not readiness.** `overall_status` GOOD does not cover label
+  provenance, judge identity or decision readiness; agents quote
+  `best_policy().decision_ready`.
+- **Planning (reference).** The planner's `n_samples`, `m_oracle` and
+  `total_cost` are per policy, and its `mde` assumes every compared policy
+  gets that allocation: how to budget k candidates plus a baseline, MDE
+  units from the rubric's declared endpoints, when an existing pilot can be
+  credited to an arm, and why `fit_variance_model` logs REFUSE-LEVEL lines
+  from its internal fits.
+- **Labeling loop.** 20+ random items per policy on shared prompts,
+  including variants the judge scores low, with raters blind to the policy
+  (was 10–25 items); stratified designs declare `known_propensity`.
+- **Fits in one tool output.** Claude Code keeps at most 30,000 characters
+  of a command's output and otherwise shows a short preview, so `SKILL.md`
+  stays under 28,500 characters (a test holds the limit) and opens with
+  the stop checks. Detail moved to `reference.md`.
+- **Smaller fixes.** Declared scales and what they change; named
+  `AuditScenario` arguments; comparison dict keys; the `ci()` naming idiom;
+  glossary rows for calibration RMSE and coverage; a Step 0 version
+  guard: below 0.9.2 the skill says it does not match the installed package.
+
+### Known limitations
+
+- With small agent models (tested: Claude Haiku 4.5), reports still
+  sometimes describe which way a non-significant point estimate leans or
+  use tie wording, and in borrowed-calibration runs can lean toward the
+  unlabeled policy under an "Undecided" verdict. The verdict line and the
+  numbers were right in those runs.
+- Library messages are unchanged in this skill-only release: `summary()`
+  and `decision_note` still offer more labels or a transport audit as equal
+  options, while the skill recommends the policy's own labels for a one-off
+  decision.
+
+## [0.9.2] - 2026-10-08
+
+Safer first runs, for people and for coding agents. Estimates, intervals,
+and the meaning of `significant` are unchanged, with one exception: a `NaN`
+label in records now means unlabeled. That call used to raise, and with
+`on_invalid="drop"` it used to delete the row, so those callers' estimates
+change. Other visible changes: a policy whose calibration transfer is
+unverified now has diagnostics status at least `warning` (raising
+`overall_status`), `residual transport NOT_CHECKED` is no longer printed for
+policies corrected by their own labels, and p-values below 0.1 print with
+three decimals.
+
+### Added
+
+- **Borrowed calibration is explicit.** A policy with no oracle labels of
+  its own borrows the calibration fitted on other policies' labels, and a
+  policy on a plug-in route (`use_augmented_estimator=False`,
+  `label_design="targeted_unknown"`) does not correct it with its own
+  labels; its estimate and every difference involving it assume that
+  calibration transfers, which the CI and p-value do not cover. `analyze_dataset` now
+  logs one warning naming those policies and the labels whose calibration
+  they borrow, and records `metadata["own_oracle_labels_by_policy"]` (each
+  policy's own non-missing oracle labels used),
+  `metadata["calibration_label_sources"]` (the policies, and
+  `"calibration_data"` for `calibration_data_path`, whose labels the
+  calibration was fit on) and `metadata["transport_unverified"]` (such
+  policies whose transport audit is not `PASS`; empty when no calibrator
+  was fit). `summary()` and `cje analyze` mark each one
+  `[borrowed calibration]` (or `[uncorrected calibration]` on a plug-in
+  route) and, before any ranking, print one named line
+  for it saying the true difference can have either sign and what would
+  settle it, by audit status and route (for `NOT_CHECKED`: label 20 or
+  more of its responses at random, turn the augmented route back on for a
+  plug-in policy with random labels, or audit transport on a held-out
+  random sample of its responses sized with `plan_transport_audits`; after
+  a `FAIL`: label, and do not re-audit to escape it); its paired
+  differences end `[borrowed calibration: <policy>]` (or `[uncorrected
+  calibration: ...]` / `[unverified calibration: ...]`), a pair whose CI
+  excludes 0 only inside a PASS audit's `delta_max` ends `[within transport
+  margin <m>]`, and when every printed pair whose CI excludes 0 is one of
+  these, the summary says "No decision-ready winner" instead of leaving a
+  lone significant pair to read as a result. That
+  policy's diagnostics status
+  (`status_per_policy`, hence `overall_status`) is at least `warning`; no
+  policy is demoted for it. `compare_policies` and `compare_all_policies`
+  results add `transport_unverified` and `conditional_on_transport` (None
+  for results saved before 0.9.2, which do not record label provenance);
+  `best_policy()` adds `decision_ready` and `decision_note`.
+  `decision_ready` is True only when the winner beats every other usable
+  policy in the paired comparison (each 95% CI above 0, and above the
+  `delta_max` of any PASS audit the difference relies on), no policy in
+  the comparison is transport-unverified or gate-flagged, and the winner
+  was not reached by demoting a flagged leader; results saved before 0.9.2,
+  or built by calling an estimator directly, are never decision-ready. A
+  pair that excludes 0 only within a PASS audit's margin is marked
+  `[within transport margin ...]` in `summary()`.
+- **Paired differences in `summary()`.** With two or more policies,
+  `summary()` prints each pair (with more than 10 pairs, those with the
+  best point estimate) as
+  `candidate - production: +0.038  95% CI [-0.027, +0.102]  p=0.22`
+  (p unadjusted; with three or more policies it points to
+  `compare_all_policies(adjust="bh")`; a pair involving a gate-flagged
+  policy ends `[gate-flagged: <policy>]`), and "No reliable winner: every
+  paired CI includes 0 (not evidence that they are equal)" when that holds.
+  The best-policy line now reads
+  `Best by point estimate: <policy> (point estimate, not a test)`, and
+  `residual transport NOT_CHECKED` is listed only for a policy that borrows
+  its calibration (an observed FAIL or INCONCLUSIVE is always listed). `cje
+  analyze` prints the same lines in the same order.
+- **`cje --version`** prints the installed version.
+- **`compare_policies` takes policy names** as well as integer indices
+  (`results.compare_policies("candidate", "production")`), and every
+  comparison dict carries `policy1`/`policy2`. An unknown name raises
+  `ValueError` listing the policies.
+- `metadata["cje_version"]` records the installed version (it was None).
+- **Data-quality warnings in `analyze_dataset`**, with no change to the
+  analysis: policy names that collide after trimming, case-folding and
+  `_`→`-`; repeated `(policy, prompt_id)` rows when no `row_id` is given;
+  labels present on only one of two or more policies (folded into the
+  borrowed-calibration warning when that one fires).
+- **The agent skill ships in the package.** `SKILL.md` and `reference.md`
+  are in the wheel at `cje/.agents/skills/cje/`, identical to
+  `skills/cje/`. `cje skill` prints `SKILL.md` for the installed version,
+  `cje skill --reference` prints `reference.md`, and `cje skill --path`
+  prints their folder (`python -m cje skill` works when `cje` is not on
+  `PATH`). `help(cje)` opens with the rules for coding agents, and the
+  `analyze_dataset` docstring carries the CSV recipe, the label-provenance
+  rule, `row_id`, exact policy names, and the borrowed-calibration rule.
+
+### Changed
+
+- **A `NaN` `oracle_label` in records is read as unlabeled**, with one INFO
+  log per call, instead of raising `Oracle field 'oracle_label' must be
+  finite`. This is the `NaN` pandas writes for blank cells. `None` or an
+  omitted field still marks a row unlabeled, and other invalid labels
+  (text, infinities, booleans) still raise. Through 0.9.1,
+  `on_invalid="drop"` deleted those rows. The same holds for
+  `calibration_data_path` files and `cje validate`; a transport probe still
+  needs a real label.
+- **The REFUSE-LEVEL warning prints the labeled range in the judge's own
+  units** (e.g. 0–100, marked "judge-score units") instead of CJE's
+  internal 0–1 scale.
+- **`EstimationResult.ci()`'s error for a bad argument** (`ci(95)`,
+  `ci("candidate")`) now says it takes a significance level and shows how
+  to look intervals up by policy name.
+
+### Documentation
+
+- **README rewritten for people deciding whether to use CJE**: what it
+  answers, then handing the work to a coding agent on the
+  first screen (`pip install -U "cje-eval>=0.9.2"`, `cje skill`, and a fill-in
+  prompt with the data path, the question, and how the labels were chosen),
+  what you need, the 60-second quickstart with its new paired block, what it
+  estimates, a compact fit table, two scoped evidence bullets, and a docs
+  map. The quickstart now prints only `summary()`, whose paired block
+  replaces its own `compare_all_policies()` loop. Detail moved rather than
+  dropped: CSV/pandas recipes, where to put labels and unequal sampling
+  rates to `skills/cje/reference.md` ("Your own data") and the interface
+  README; the guardrails, audit states, best-policy demotion, and levels
+  versus rankings to the diagnostics README ("Claims CJE refuses to make");
+  the estimand, assumptions, how it works, why Direct mode only, and the
+  full validation numbers to a new Methods section in the estimators
+  README; the label-savings arithmetic to a new guide,
+  `guides/evaluation-planning.md`. Links to the README's removed sections
+  (`#how-it-works`, `#validation-against-reference-labels`,
+  `#levels-rankings-and-production-outcomes`, `#why-direct-mode-only-no-ipsdr`,
+  `#development`) now open at the top of the page.
+- **Skill.** Step 0 at the top installs `"cje-eval>=0.9.2"` on Python
+  3.10–3.13 and prints `cje.__version__`: on Python 3.9 a bare
+  `pip install cje-eval` silently installs the legacy 0.5 line. A
+  hard-rules block follows, with a new rule: a policy with no labels of its
+  own and no transport `PASS` is never named the winner or called
+  "significant" (the verdict is undecided, and a raw judge gap toward it is
+  a red flag, not corroboration). Agents read `reference.md` with
+  `cje skill --reference` or fetch the raw files with `curl`, not a
+  summarizing web fetcher. Reports lead with the verdict (winner, no
+  reliable winner, or undecided because ...), then the size and CI, then
+  what would make it firm. `reference.md` documents the fields above, noting
+  which versions have them.
+- The estimators README described the estimand as the "mean calibrated
+  reward of each policy on a shared prompt set"; it now matches the README:
+  each policy's mean oracle label over the population the prompts were
+  sampled from. The interface README no longer implies that
+  `analyze_dataset` checks calibration reuse by itself: it audits transport
+  only when given held-out probes.
+- The README forest plot showed invented vendor-model results with no data
+  source. It is now drawn from the shipped Arena sample by
+  `scripts/make_readme_forest_plot.py`: calibrated estimates against mean
+  labels on held-out responses, with each policy's audit state.
+- The synthetic quickstart's policies are `production` and `candidate`
+  instead of vendor-style model names; the numbers are unchanged.
+- README: the quickstart's stale "Upgrading to 0.8.0" note is now a one-line
+  pointer to this changelog. The scope table says CJE estimates a candidate
+  model or prompt from its generated responses before shipping (with offline
+  labels and a held-out audit), and describes the removed IPS/DR line as
+  reweighting another policy's logged responses rather than as
+  "counterfactual" estimation. The skill uses the same wording.
+- Colab notebooks install 0.9.2 (were 0.7.1). The core demo's adversarial
+  section now matches its own output: the calibration learned on the base
+  policy, not the judge, inflates the adversarial policy's level, and the
+  transport audit FAILs. The CLI text it quotes matches the current CLI.
+- New-user pass on the README and skill: the quickstart prints the paired
+  comparison (candidate - production +0.038, 95% CI [-0.027, +0.102]) and says
+  `Best by point estimate` is not a test; why a policy without its own labels
+  gets a narrower interval; a "Your own data" section (CSV/pandas with NaN ->
+  None, where to put labels, `label_design="known_propensity"`); the estimand
+  and assumptions; validation claims scoped (model-reference study, corrected
+  coverage rerun); REFUSE-LEVEL range units and how to clear it without
+  hand-picking; reused calibration labels as probes always pass
+  (`observation_id` guards this); `compare_policies` indices follow the
+  name-sorted `target_policies`. The skill and reference say how each version
+  treats a NaN label (rejected through 0.9.1, read as unlabeled from 0.9.2),
+  ask agents to establish label provenance, and require own labels or a
+  transport `PASS` before naming an unlabelled policy the winner. Reference detail on audit
+  states, best_policy demotion and the array API moved to the module READMEs.
+- Planning notebook: judge-quality tiers match `explain()` (0.85 / 0.65 /
+  0.40), the example session is internally consistent, the fitted-model R²
+  is explained, and per-replicate coverage warnings from internal refits are
+  silenced. The `simulate_variance_model` docstring uses the same tiers.
 
 ## [0.9.1] - 2026-10-06
 

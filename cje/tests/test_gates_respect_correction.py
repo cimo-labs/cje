@@ -328,7 +328,7 @@ def test_transport_fail_does_not_demote_corrected_policy(
     assert f"    note: {note}" in text.splitlines()
     assert f"Limitations: {CORRECTED_TRANSPORT}" in text
     assert best_policy_lines(result) == [
-        "Best by point estimate: candidate",
+        "Best by point estimate: candidate (point estimate, not a test)",
         f"Limitations: {CORRECTED_TRANSPORT}",
     ]
     assert not any(
@@ -388,10 +388,10 @@ def test_convenience_labels_keep_gate(
     )
 
 
-def test_design_check_warns_without_changing_outputs(
+def test_unrepresentative_labels_warn_and_are_never_good(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """A failed check without any map finding only logs a warning."""
+    """Without any map finding, a failed check gates nothing but is not "good"."""
     data = _s1(tmp_path)
     with caplog.at_level(logging.INFO):
         result = analyze_dataset(
@@ -409,7 +409,7 @@ def test_design_check_warns_without_changing_outputs(
         "reasons": [],
     }
     assert result.diagnostics is not None
-    assert _status(result, "candidate") == Status.GOOD
+    assert _status(result, "candidate") == Status.WARNING
     assert result.best_policy().name == "candidate"
     assert (
         sum(m.startswith(DESIGN_WARNING) for m in _messages(caplog, logging.WARNING))
@@ -419,9 +419,13 @@ def test_design_check_warns_without_changing_outputs(
     text = result.summary()
     assert "note:" not in text
     assert EXEMPT_SUFFIX not in text
+    assert (
+        "  candidate: its labelled rows do not look like a representative sample of "
+        "its rows, so the estimate can be off by more than its CI says."
+    ) in text.splitlines()
+    assert text.endswith("Status: warning")
     assert best_policy_lines(result) == [
-        "Best by point estimate: candidate",
-        "Limitations: residual transport NOT_CHECKED",
+        "Best by point estimate: candidate (point estimate, not a test)"
     ]
 
 
@@ -604,21 +608,29 @@ def test_plug_in_routes_unchanged(tmp_path: Path, case: str, route: str) -> None
         f"({fail_reason}; diagnostics status CRITICAL); pass reliable_only=False "
         "for the raw argmax"
     )
-    assert result.summary() == "\n".join(
-        [
-            f"CJE Estimation Results (method: {result.method})",
-            f"  baseline   {est[0]:.3f}  95% CI [{lo[0]:.3f}, {hi[0]:.3f}]",
-            f"  candidate  {est[1]:.3f}  95% CI [{lo[1]:.3f}, {hi[1]:.3f}]"
-            "  [gate: FLAGGED]",
-            "Best by point estimate: candidate",
-            "Limitations: flagged by the reliability gates; residual transport FAIL",
-            demoted,
-            "Status: critical",
-        ]
-    )
+    kind = "borrowed" if case == "no_labels" else "uncorrected"
+    transport = f"{kind} calibration (residual transport FAIL)"
+    lines = result.summary().splitlines()
+    assert lines[:3] == [
+        f"CJE Estimation Results (method: {result.method})",
+        f"  baseline   {est[0]:.3f}  95% CI [{lo[0]:.3f}, {hi[0]:.3f}]"
+        f"  [{kind} calibration]",
+        f"  candidate  {est[1]:.3f}  95% CI [{lo[1]:.3f}, {hi[1]:.3f}]"
+        f"  [gate: FLAGGED]  [{kind} calibration]",
+    ]
+    best = "Best by point estimate: candidate (point estimate, not a test)"
+    start = lines.index(best)
+    assert lines[start : start + 3] == [
+        best,
+        f"Limitations: flagged by the reliability gates; {transport}",
+        demoted,
+    ]
+    assert lines[-1] == "Status: critical"
+    assert not any(line.startswith("    note: ") for line in lines)
+    assert result._correction_check_lines() == []
     assert best_policy_lines(result) == [
-        "Best by point estimate: candidate",
-        "Limitations: reliability gates flagged this policy; residual transport FAIL",
+        best,
+        f"Limitations: reliability gates flagged this policy; {transport}",
         demoted,
     ]
 
@@ -824,6 +836,17 @@ def test_known_propensity_certain_unlabelled_rows_keep_gate(
         "declared label propensity of 1 (certain to be labelled), which the "
         "declared design rules out"
     )
+
+    # Without an audit nothing gates it, but the summary still says so.
+    unaudited = analyze_dataset(
+        fresh_draws_data={"candidate": rows},
+        label_design="known_propensity",
+        label_propensities={"candidate": [1.0] * n},
+        **_external(_anchor(tmp_path, seed=67)),
+    )
+    assert unaudited.gates["candidate"].flagged is False
+    assert _status(unaudited, "candidate") == Status.WARNING
+    assert "  candidate: 260 unlabelled rows" in unaudited.summary()
 
     # Propensity 1 on the labelled rows only is a valid declaration.
     unit = correction_design_check(
@@ -1717,9 +1740,9 @@ def test_cli_marks_exempt_audit(
     assert main() == 0
     out = capsys.readouterr().out
     assert (
-        "    residual transport: FAIL (calibration map only; estimate "
+        "    residual transport FAIL (calibration map only; estimate "
         "residual-corrected)\n" in out
     )
-    assert "    residual transport: NOT_CHECKED\n" in out
+    assert "  unbalanced: its labelled rows do not look like a " in out
     assert "design check" not in out
     assert "Best by point estimate: " in out

@@ -11,6 +11,59 @@ Direct mode has no importance weights, so there are no weight/overlap metrics he
 1. **Coverage** — did the calibrator see oracle labels where this policy's judge scores live? → the **boundary card** (coverage badge).
 2. **Transport** — does a calibrator learned on one policy/era still hold on another? → the **transport audit**.
 
+## Claims CJE refuses to make
+
+Diagnostics never act silently; every estimate ships with its limitations attached. This section is the user-level summary; the sections below document each mechanism.
+
+**Score-support badge (automatic).** Each policy gets a scalar badge checking only whether its judge scores extrapolate beyond the labeled score range (not residual bias, covariate shift, or ranking validity). When at least 5% of scores land outside it, the estimate carries `REFUSE-LEVEL`:
+
+```text
+REFUSE-LEVEL for policy 'candidate': 88.3% of fresh-draw judge scores fall
+outside the oracle calibration range [0.161, 0.595] (judge-score units). Do not
+report level (absolute) claims for this policy from this fit. Collect oracle
+labels covering the missing score range.
+```
+
+From 0.9.2 the warning prints the labeled range in your judge's own units (e.g. 0–100); through 0.9.1 it printed CJE's internal 0–1 judge scale. `results.metadata["boundary_cards"][policy]["oracle_s_range"]` gives it in your judge's units on every version. Expect the badge at small label counts: with m random labels, about 2/(m+1) of responses fall outside the labeled range by chance (in simulation it fired in about 90% of runs at 10 labels, 70% at 20 and 40% at 40). To clear it, label more responses at random within judge-score strata that include the extremes, declaring any unequal rates with `label_design="known_propensity"`; hand-picked out-of-range labels clear the badge but, treated as a random sample, bias the estimate.
+
+**Borrowed calibration.** A policy with no oracle labels of its own borrows the calibration fitted on other policies' labels. Its estimate, and every difference involving it, assume that calibration transfers, and the CI and p-value do not cover that assumption. From 0.9.2 this is explicit: `metadata["own_oracle_labels_by_policy"]` counts each policy's own labels, `metadata["transport_unverified"]` lists the policies whose estimate relies on an unverified calibration transfer (no oracle labels of their own, or a plug-in route that does not correct with them) and whose transport audit is not `PASS` (a policy on a plug-in route, `use_augmented_estimator=False` or `label_design="targeted_unknown"`, counts too and is marked `[uncorrected calibration]`), `analyze_dataset` logs a warning naming them, `summary()` prints a line for each (status at least WARNING), comparisons involving one carry `conditional_on_transport: true` (None for results that do not record label provenance, such as those saved before 0.9.2), and `best_policy()` reports `decision_ready=False` whenever one is in the ranking. `significant` keeps its meaning. To make such a policy decision-ready, label a random sample of its own responses (20 or more), or audit the reuse with held-out probes (below) sized with `plan_transport_audits`.
+
+**How much calibration drift would change a comparison?** When a pair relies on unverified transport, `compare_policies("candidate", "baseline")` reports a `transport_tipping_point` alongside `transport_unverified` if its gates allow reporting. Consider a fixed residual calibration error remaining after any correction already included in each estimate. If the candidate's calibrated mean is 3 points too high and the baseline's is 1 point too low, their errors shift the candidate-minus-baseline difference by −4 points. Equal errors cancel. To attribute the shift to the candidate alone, hold the baseline's remaining error at zero.
+
+The default threshold is zero. Pass a predeclared difference in output-label units as `sensitivity_margin`. For a candidate-minus-baseline difference of +6 with conditional interval [+2,+10], the following calculations show what the returned fields mean.
+
+| Threshold (`margin`) | Signed net residual to put the point at the threshold (`point_shift`) | Smallest signed net residual for the paired interval to include the threshold (`interval_shift`) |
+|---:|---:|---:|
+| 0 | −6 | −2 |
+| +3 | −3 | 0 |
+
+These additive shifts use output-label units. Check feasibility against the outcome's known support. With outcomes in [a,b] and the baseline held at μ, the candidate-minus-baseline point difference can range from a−μ to b−μ. With a [0,1] pass rate and a baseline of 0.95, a margin of +0.10 would require a candidate pass rate of 1.05. The function returns the algebraic shift even for such an unattainable margin. When both arms can move, the possible difference ranges from a−b to b−a.
+
+Reversing the order of the policies also reverses the sign convention for a business threshold. The calculation estimates neither the size nor the probability of actual drift. The p-value still tests zero. Use the transport audit and decision flags for any release claim. The field is omitted for raw judge scores, missing transport provenance, and blocked or flagged comparisons. A finite point can have `interval_shift=None` on a fallback inference route without paired bounds.
+
+**Residual transport audit (opt-in).** Reusing a calibration map on another policy, time period, or domain is an assumption. Grade it with held-out oracle probes that were not used to fit the calibrator (calibration labels reused as probes give a near-zero residual by construction; give draws and probes an `observation_id` and CJE rejects the overlap), plus a predeclared practical margin in the units of `results.estimates`:
+
+```python
+from cje import TransportAuditConfig, analyze_dataset
+
+transport = TransportAuditConfig(
+    probes_by_policy={"candidate": held_out_probe_rows},  # same record shape as draws, oracle_label filled
+    delta_max_by_policy={"candidate": 0.03},  # OUTPUT units (units of results.estimates)
+)
+results = analyze_dataset(fresh_draws_data=draws, transport=transport)
+print(results.metadata["transport_audits"]["candidate"]["status"])
+```
+
+The grading rules (`PASS`, `FAIL`, `INCONCLUSIVE`, `NOT_GRADED`, `NOT_CHECKED`), the 20-effective-cluster floor, and which states flag a policy are under [Transportability Audit](#transportability-audit). Of these states, only an observed `FAIL` hard-flags a policy whose estimate depends on that map, and a `PASS` does not change any estimate or interval.
+
+**Use audit labels for correction.** Probes only grade. To correct an estimate, attach probability-sampled labels to their matching evaluation responses (the `augmented` route) and use the recomputed intervals; those labels then no longer validate it independently ([audit-to-correction guide](../../guides/audit-correction.md), with a runnable example).
+
+**Plan audit labels before collecting them.** `plan_transport_audits` sizes independent audit probes and the total label budget under declared residual assumptions; it is a Gaussian planning model, not an observed audit ([audit budget guide](../../guides/audit-budget-planning.md)).
+
+**Reliability-aware winner.** `results.best_policy()` skips a gate-flagged argmax and returns the best gate-passing policy, loudly ([output and fields](../interface/README.md#command-line-interface)); `reliable_only=False` returns the raw argmax, marked `flagged`. A demotion is not a comparison: no test is applied (with two policies, it simply returns the unflagged one). When labels come from one baseline policy, a better candidate whose judge scores exceed the labeled range is exactly what triggers the flag; clear it, then use `compare_all_policies()`.
+
+**Levels and rankings.** A level claim concerns a policy's mean oracle outcome; a ranking concerns the oracle difference between two policies, which equals the calibrated-prediction difference plus the difference in their mean residuals. A common residual offset cancels, so a failed level audit does not by itself prove the ordering wrong. Conversely, individual-score monotonicity or a scalar support badge does not certify policy ordering under a shift. Use the paired comparison (`results.compare_all_policies()`) with evidence about the residual difference; CJE has no validated automatic label-free reuse gate.
+
 ## File Structure
 
 ```
@@ -100,7 +153,7 @@ The returned `BoundaryCard` dataclass carries `status`, `out_of_range`, `saturat
 
 **Wiring**: `CalibratedDirectEstimator.estimate()` computes a card per policy automatically, grading each policy's fresh-draw judge scores against the oracle S-range the reward calibrator recorded at fit time. Cards land in `diagnostics.boundary_cards` and `result.metadata["boundary_cards"]`; for a calibrator-dependent point route, REFUSE-LEVEL triggers a loud warning, sets that policy's status to CRITICAL, and flags it in `result.metadata["reliability_gates"]` (`refuse_level_claims`). A fully observed `direct_oracle` estimate does not use the calibrator, so its card remains descriptive with `applies_to_current_estimate=false` and cannot gate that estimate. The same holds for a residual-corrected (`augmented`) estimate whose correction design check passes (`correction_design_check` and `level_gate_scope` in `gates.py`; thresholds `CORRECTION_EXEMPT_MIN_LABELLED_PROMPTS` and `CORRECTION_DESIGN_BALANCE_T`): the card gets `gate_exemption="residual_corrected"`, and the gate `exemption` and a note. `refuse_level_policies` and `validate()` leave out those exempt cards.
 
-**Fixing a REFUSE-LEVEL badge**: collect oracle labels covering the missing score range (the warning names the range), then re-run.
+**Fixing a REFUSE-LEVEL badge**: collect a probability sample of oracle labels that reaches the missing score range (random within judge-score strata; pass `label_design="known_propensity"` if rates differ), then re-run. The known-propensity interval uses only each row's inclusion probability: it matches rows labeled independently, and with a fixed number of labels per judge-score stratum it is valid and only slightly conservative (strata that predict the calibration residual make it more conservative; see [reference.md: Your own data](../../skills/cje/reference.md#your-own-data)). The warning names the range (in your judge's units from 0.9.2; on the internal 0–1 scale through 0.9.1), and the card's `oracle_s_range` gives it in your judge's units.
 
 ## Transportability Audit
 
@@ -117,6 +170,8 @@ The returned `BoundaryCard` dataclass carries `status`, `out_of_range`, `saturat
    - **NOT_GRADED**: no `delta_max` was declared — the residual estimate and CI are descriptive and can never PASS or FAIL. Calling without a margin emits a `UserWarning` prompting you to declare one.
 
 `NOT_CHECKED` is the fifth state, reserved for high-level `analyze_dataset` results when no independent probe was supplied for a policy; the low-level audit never fabricates it. There is no `WARN` status — diagnostics deserialized with a legacy `WARN` value normalize to `INCONCLUSIVE` (`reason_code="legacy_warn"`).
+
+**Inside `analyze_dataset`** (`transport=TransportAuditConfig(...)`), `family_size` defaults to the number of policies given probes (Bonferroni across them; pass a larger value if other audits share the decision). Of the audit states, only an observed `FAIL` hard-flags a policy, and only one whose estimate depends on the audited calibration; every other unresolved state remains visible as a limitation without suppressing the estimate, and a `PASS` does not change any estimate or interval. Called directly on an already fitted calibrator, `audit_transportability(results.calibrator, probe_rows, delta_max=...)` and its array twin `cje.transport_audit(probe_scores, probe_labels, results.calibrator, delta_max=...)` run the same audit but return a standalone diagnostic; they do not flag `results`. Their `family_size` defaults to 1, so pass the number of audited policies to get the same Bonferroni adjustment.
 
 **Units**: `delta_max` (and `delta_hat`/`delta_ci`) are in the units of the probe `oracle_label` values — this audit grades `oracle_label − calibrator.predict(...)` with no rescaling. For audits wired through `analyze_dataset(transport=TransportAuditConfig(...))`, probe labels are converted to the result OUTPUT scale first, so those margins are in output units (the units of `result.estimates`).
 
@@ -137,12 +192,12 @@ probe = [json.loads(line) for line in open("gpt56_mini_probe.jsonl")]
 diag = audit_transportability(
     results.calibrator,
     probe,
-    group_label="policy:gpt-5.6-mini",
+    group_label="policy:candidate",
     delta_max=0.05,  # predeclared practical margin, probe oracle-label units
     family_size=2,   # all policy/group audits used in this decision
 )
 print(diag.summary())
-# Residual transport: PASS | Group: policy:gpt-5.6-mini | N=60 (60 clusters) | delta: +0.012 (CI: [-0.008, +0.032]) | margin: +/-0.050
+# Residual transport: PASS | Group: policy:candidate | N=60 (60 clusters) | delta: +0.012 (CI: [-0.008, +0.032]) | margin: +/-0.050
 
 diag.plot()  # residuals by score decile (requires the viz extra)
 
@@ -166,7 +221,7 @@ for s in samples[:3]:
           f"→ calibrated={s['calibrated']:.2f}  oracle={s['oracle_label']:.2f}")
 ```
 
-`sort_by="residual"` (default) puts the samples that most fooled the judge first; `"abs_residual"` sorts by error magnitude; `None` preserves input order.
+`sort_by="residual"` (default) puts the largest overestimates first (calibrated score furthest above the oracle); `"abs_residual"` sorts by error magnitude; `None` preserves input order.
 
 ## Robust Inference
 

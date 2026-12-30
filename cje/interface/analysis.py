@@ -9,6 +9,7 @@ metadata.
 """
 
 import logging
+import sys
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
@@ -16,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from ..calibration import calibrate_dataset
+from ..data.loaders import CalibrationRecords, DatasetLoader
 from ..data.models import Dataset, EstimationResult
 from ..data.normalization import ScaleDeclaration, validate_values_on_scale
 from ._removed import validate_estimator_name
@@ -61,6 +63,8 @@ def analyze_dataset(
     fresh_draws_dir: Optional[str] = None,
     fresh_draws_data: Optional[Dict[str, List[Dict[str, Any]]]] = None,
     calibration_data_path: Optional[str] = None,
+    calibration_data: Optional[CalibrationRecords] = None,
+    calibration_weight_field: Optional[str] = None,
     combine_oracle_sources: bool = True,
     estimator: str = "auto",
     judge_field: str = "judge_score",
@@ -83,6 +87,83 @@ def analyze_dataset(
     """
     Analyze policies using fresh draws (Direct mode).
 
+    Coding agents: run ``cje skill`` (or ``python -m cje skill``) first and
+    follow it; it holds the rules for choosing labels and reporting results.
+
+    Each record is one judged response, ``{"prompt_id", "judge_score",
+    "oracle_label"}``, grouped by policy. ``oracle_label`` (a human rating,
+    expert review, or observed outcome) is optional: None, an omitted field,
+    or a float NaN means unlabeled. Responses that share a ``prompt_id`` are
+    paired across policies and clustered for uncertainty, so reuse the same
+    ids. Judge and label scales may differ; estimates come back on the label
+    scale.
+
+    Recipe, from a CSV with columns prompt_id, variant, judge_score,
+    human_rating (blank = unlabeled)::
+
+        import csv
+        from collections import defaultdict
+
+        import cje
+
+        draws = defaultdict(list)
+        with open("evals.csv") as f:
+            for row in csv.DictReader(f):
+                draws[row["variant"]].append({
+                    "prompt_id": row["prompt_id"],
+                    "judge_score": float(row["judge_score"]),
+                    "oracle_label": (
+                        float(row["human_rating"])
+                        if (row["human_rating"] or "").strip()
+                        else None
+                    ),
+                })
+        results = cje.analyze_dataset(fresh_draws_data=dict(draws))
+        print(cje.__version__)
+        print(results.summary())  # estimates, paired differences, caveats
+        print(results.compare_policies("candidate", "production"))
+
+    From pandas, ``df.to_dict("records")`` per policy works: NaN labels are
+    read as unlabeled.
+
+    Rules the numbers depend on:
+
+    - Provenance: attach oracle labels only to responses sampled at random
+      (or with known inclusion probabilities, declared through
+      ``label_design="known_propensity"``). Hand-picked labels bias the
+      estimate, and CJE cannot detect it. Use one fixed judge and rubric for
+      every policy.
+    - Policy names are used exactly as given and listed sorted by name:
+      ``"gpt_4"`` and ``"GPT-4"`` are two different policies (a warning is
+      logged when names differ only in case, spaces, or ``_``/``-``).
+    - ``row_id``: give each row a stable, unique ``row_id`` (or a
+      ``draw_idx``) when a prompt has several rows for one policy. Rows
+      without one that repeat a ``(policy, prompt_id)`` are analyzed as
+      repeated draws of that prompt, and a warning is logged in case they
+      are accidental duplicates.
+    - Borrowed calibration: a policy with no oracle labels of its own is
+      estimated through the calibration fit on other labels (other
+      policies' or an external calibration table); so is a policy on a
+      plug-in route (``use_augmented_estimator=False`` or
+      ``label_design="targeted_unknown"``) whose own labels do not correct
+      its estimate. Its CI, and the CI and p-value of every difference
+      involving it, assume that calibration transfers to its responses,
+      which they do not test. Such policies are listed in
+      ``metadata["transport_unverified"]`` until a held-out transport audit
+      PASSes; their comparisons carry ``conditional_on_transport=True``,
+      ``best_policy().decision_ready`` is False whenever one is in the
+      ranking, and ``summary()`` names each one. Until then, name no winner
+      and no lean between it and another policy, even when the paired CI
+      excludes 0. A raw judge-score gap in its favour is not corroboration:
+      the calibrated estimate is a map of those same scores, and a judge
+      that over-rates the unlabeled policy would produce the same gap.
+      Label at least 20 random responses of that policy, or audit transport
+      with held-out probes (``transport=``, sized with
+      ``plan_transport_audits``); an audit also needs random oracle labels
+      on that policy's own responses.
+    - Compare policies with the paired test (``compare_policies("a", "b")``
+      or ``compare_all_policies()``), never by eyeballing per-policy CIs.
+
     This high-level function handles:
     - Data loading and validation
     - Automatic reward calibration (judge → oracle mapping)
@@ -101,9 +182,19 @@ def analyze_dataset(
             Use this to learn judge→oracle mapping from a curated oracle set separate
             from your evaluation data. If combine_oracle_sources=True (default), will
             pool with oracle labels from fresh_draws for maximum efficiency.
+        calibration_data: In-memory alternative to calibration_data_path. A sequence
+            of record dicts or a pandas DataFrame with unique columns. Uses the
+            external calibration fields, declared scales and source pooling rules.
+            A DataFrame's index is ignored; pass prompt_id and any stable row_id
+            as columns.
+        calibration_weight_field: Optional numeric field on each labeled external
+            row (top-level or in metadata). Requires combine_oracle_sources=False.
+            Positive relative weights are normalized to mean one over retained
+            labels and used in the calibration fit and its uncertainty refits.
+            Evaluation rows retain their own sampling and labeling design.
         combine_oracle_sources: Whether to pool oracle labels from all sources
             (calibration_data + fresh_draws). Default True for data efficiency.
-            Set False to use ONLY calibration_data_path for learning calibration.
+            Set False to fit only on the external calibration set.
             When combining, every source's (judge, oracle) pair enters calibration
             (labels attach to responses); only true duplicates are deduped.
         estimator: Estimator type. Options:
@@ -138,11 +229,11 @@ def analyze_dataset(
             the legacy observed-range normalization behavior.
         fresh_oracle_scale: Optional declared scale for oracle labels embedded
             in the evaluation draws.
-        calibration_judge_scale: Optional declared scale for judge scores in
-            ``calibration_data_path``. External calibration data defaults to
+        calibration_judge_scale: Optional declared scale for judge scores in the
+            external calibration set. External calibration data defaults to
             the unit interval and does not infer its scale from observations.
         calibration_oracle_scale: Optional declared scale for oracle labels in
-            ``calibration_data_path``.
+            the external calibration set.
         output_scale: Optional result ``(minimum, maximum)`` display scale. By
             default, calibrated results use their oracle source scale and
             uncalibrated results use the evaluation judge scale. Declaring a
@@ -175,7 +266,19 @@ def analyze_dataset(
     Returns:
         EstimationResult with estimates, standard errors, and metadata.
 
-        New metadata fields when using calibration_data_path:
+        Metadata about where each estimate's labels come from:
+        - results.metadata["own_oracle_labels_by_policy"]: {policy: number of
+          that policy's own oracle labels the analysis used}
+        - results.metadata["calibration_label_sources"]: the labels the
+          calibration was fit on (policy names, plus "calibration_data" for
+          external calibration records); empty when no calibrator was fit
+        - results.metadata["transport_unverified"]: sorted policies whose
+          estimate relies on an unverified calibration transfer (no labels
+          of their own, or a plug-in route that does not correct with them)
+          and whose transport audit is not PASS
+        - results.metadata["cje_version"]: the cje-eval version that ran
+
+        Metadata fields when using external calibration data:
         - results.metadata["oracle_sources"]: Breakdown of oracle labels by source
         - results.metadata["oracle_sources"]["conflicts"]: Cross-source oracle disagreements
           on rows sharing an explicit observation_id
@@ -204,13 +307,13 @@ def analyze_dataset(
         fresh_draws_from_dict,
     )
     from ..data.ingest import fresh_draws_data_from_file
-    from ..data.loaders import DatasetLoader
     from ..data.models import Sample
     from ..data.normalization import (
         ScaledCalibrator,
         coerce_scale,
         unit_scale,
     )
+    from ..diagnostics.reward_boundary import judge_units_for_warnings
     from ..diagnostics.robust_inference import CalibrationProvenance, LabelDesign
     from ..estimators.direct_method import CalibratedDirectEstimator
 
@@ -224,6 +327,27 @@ def analyze_dataset(
             "Provide exactly one evaluation source: fresh_draws_dir or "
             "fresh_draws_data, not both."
         )
+    if calibration_data_path is not None and calibration_data is not None:
+        raise ValueError(
+            "Provide only one of calibration_data_path or calibration_data."
+        )
+    has_external_calibration = (
+        calibration_data_path is not None or calibration_data is not None
+    )
+    if calibration_weight_field is not None:
+        if (
+            not isinstance(calibration_weight_field, str)
+            or not calibration_weight_field.strip()
+        ):
+            raise ValueError(
+                "calibration_weight_field must name a numeric metadata field."
+            )
+        if not has_external_calibration or combine_oracle_sources:
+            raise ValueError(
+                "calibration_weight_field requires external calibration data and "
+                "combine_oracle_sources=False. Historical and evaluation labels "
+                "have separate sampling designs."
+            )
     # Loud by default: invalid records raise unless the caller explicitly
     # opts into dropping (strict is a compatibility no-op — the default
     # already errors).
@@ -305,6 +429,7 @@ def analyze_dataset(
         logger.info(
             f"Found {len(target_policies)} policies: {', '.join(target_policies)}"
         )
+    one_policy_labels_warning = _warn_data_quality(raw_fresh_draws, fresh_draws_dict)
 
     all_fresh_draws = []
     for fd in fresh_draws_dict.values():
@@ -320,7 +445,7 @@ def analyze_dataset(
     ) == len(target_policies)
 
     # --- 5. Resolve the calibration source and calibrate:
-    # calibration_data_path (optionally pooled with labeled draws via
+    # External data (optionally pooled with labeled draws via
     # _combine_oracle_sources) OR oracle-in-draws
     oracle_sources_metadata = None
     calibration_result = None
@@ -329,12 +454,12 @@ def analyze_dataset(
     covariate_names = None
     oracle_coverage = 0.0
     n_calibration_clusters = 0
+    calibration_weights = None
+    weight_summary = None
     calibration_oracle_public_scale = unit_scale()
     calibration_judge_public_scale = unit_scale()
 
-    if calibration_data_path:
-        if verbose:
-            logger.info(f"Loading calibration dataset from {calibration_data_path}")
+    if has_external_calibration:
         calibration_loader = DatasetLoader(
             judge_field=judge_field,
             oracle_field=oracle_field,
@@ -343,9 +468,19 @@ def analyze_dataset(
             strict=strict,
             on_invalid=invalid_mode,
         )
-        calibration_dataset = calibration_loader.load_from_jsonl(calibration_data_path)
+        if calibration_data is not None:
+            calibration_dataset = calibration_loader.load_from_records(calibration_data)
+        else:
+            assert calibration_data_path is not None
+            calibration_dataset = calibration_loader.load_from_jsonl(
+                calibration_data_path
+            )
         calibration_judge_public_scale = calibration_loader.judge_scale
         calibration_oracle_public_scale = calibration_loader.oracle_scale
+        if calibration_weight_field is not None:
+            calibration_weights, weight_summary = _external_fit_weights(
+                calibration_dataset, calibration_weight_field
+            )
         for sample in calibration_dataset.samples:
             sample.metadata["row_role"] = "external"
             sample.metadata["source"] = "calibration_data"
@@ -371,7 +506,7 @@ def analyze_dataset(
                 )
             )
         else:
-            # Use ONLY calibration_data_path for learning calibration
+            # Fit only on the external calibration set
             if verbose:
                 logger.info(
                     "Using calibration data exclusively (combine_oracle_sources=False)"
@@ -421,11 +556,13 @@ def analyze_dataset(
                 oracle_field="oracle_label",
                 enable_cross_fit=True,
                 covariate_names=covariate_names,
+                sample_weight=calibration_weights,
             )
             calibration_provenance = _build_calibration_provenance(
                 calibration_dataset_for_rewards,
                 covariate_names,
                 CalibrationProvenance,
+                sample_weights=calibration_weights,
             )
         else:
             covariate_names = _build_covariate_list(
@@ -553,7 +690,7 @@ def analyze_dataset(
                 "No oracle labels found — returning UNCALIBRATED judge-score "
                 "means; CIs do not account for judge bias. Results will be "
                 "labeled method='naive_direct'. Add oracle labels to the "
-                "fresh draws or provide calibration_data_path to calibrate."
+                "fresh draws or provide external calibration data to calibrate."
             )
 
     direct_oracle_without_calibration_policies = (
@@ -599,6 +736,7 @@ def analyze_dataset(
         **estimator_kwargs,
     )
 
+    own_oracle_labels_by_policy: Dict[str, int] = {}
     for policy in target_policies:
         fd = fresh_draws_dict[policy]
         if calibration_result is not None and covariate_names:
@@ -617,8 +755,14 @@ def analyze_dataset(
                 }
             )
         estimator_obj.add_fresh_draws(policy, fd)
+        own_oracle_labels_by_policy[policy] = sum(
+            1 for sample in fd.samples if sample.oracle_label is not None
+        )
 
-    results = estimator_obj.fit_and_estimate()
+    # The estimator fits on internal [0, 1] judge scores; REFUSE-LEVEL
+    # warnings print the labeled range in the judge's own units.
+    with judge_units_for_warnings(fresh_judge_public_scale):
+        results = estimator_obj.fit_and_estimate()
     declared_output_scale = coerce_scale(output_scale, field_name="output_scale")
     if mixed_direct_without_calibration:
         # Oracle and judge values can have different public scales. A single
@@ -640,7 +784,7 @@ def analyze_dataset(
         result_output_scale = declared_output_scale
         result_scale_source = "declared"
     elif (
-        calibration_data_path
+        has_external_calibration
         and calibration_result is not None
         and oracle_sources_metadata is not None
         and oracle_sources_metadata.get("calibration_data", {}).get("n_oracle", 0) > 0
@@ -709,7 +853,7 @@ def analyze_dataset(
             )
 
     # Calibration source metadata
-    if calibration_data_path:
+    if has_external_calibration:
         results.metadata["calibration"] = (
             (
                 "from_calibration_data_combined"
@@ -727,7 +871,20 @@ def analyze_dataset(
                 )
             )
         )
-        results.metadata["calibration_data_path"] = calibration_data_path
+        if invalid_mode == "drop":
+            results.metadata["n_invalid_calibration_dropped"] = (
+                calibration_dataset.metadata["n_invalid_dropped"]
+            )
+        if weight_summary is not None:
+            results.metadata["calibration_weighting"] = {
+                **weight_summary,
+                "fit_performed": calibration_result is not None,
+            }
+        if calibration_data_path is not None:
+            results.metadata["calibration_data_path"] = calibration_data_path
+        results.metadata["calibration_data_input"] = (
+            "records" if calibration_data is not None else "jsonl"
+        )
     else:
         results.metadata["calibration"] = (
             "from_fresh_draws"
@@ -821,10 +978,10 @@ def analyze_dataset(
         fresh_judge_scale=fresh_judge_public_scale,
         fresh_oracle_scale=fresh_oracle_public_scale,
         calibration_judge_scale=(
-            calibration_judge_public_scale if calibration_data_path else None
+            calibration_judge_public_scale if has_external_calibration else None
         ),
         calibration_oracle_scale=(
-            calibration_oracle_public_scale if calibration_data_path else None
+            calibration_oracle_public_scale if has_external_calibration else None
         ),
         output_scale=result_output_scale,
         invalid_mode=invalid_mode,
@@ -865,7 +1022,232 @@ def analyze_dataset(
         output_scale=result_output_scale,
     )
 
+    _record_borrowed_calibration(
+        results,
+        target_policies=target_policies,
+        own_oracle_labels_by_policy=own_oracle_labels_by_policy,
+        calibration_dataset=(
+            calibration_dataset_for_rewards if calibration_result is not None else None
+        ),
+    )
+    # The borrowed-calibration WARNING names the same policies and the labels
+    # they borrow; log the generic labels-on-one-policy warning only when it
+    # did not fire (a PASS audit, or no calibrator fitted).
+    if one_policy_labels_warning and not results.metadata.get("transport_unverified"):
+        logger.warning(one_policy_labels_warning)
+    from .. import __version__ as cje_version
+
+    results.metadata["cje_version"] = cje_version
+
     return results
+
+
+def _record_borrowed_calibration(
+    results: EstimationResult,
+    *,
+    target_policies: List[str],
+    own_oracle_labels_by_policy: Dict[str, int],
+    calibration_dataset: Optional[Dataset],
+) -> None:
+    """Make borrowed calibration explicit in metadata, status, and the log.
+
+    A policy with no oracle labels of its own is estimated through a
+    calibration fit on other labels; so is a policy on a plug-in route that
+    does not correct with its own labels (``EstimationResult.
+    _relies_on_transport``). Its interval and every paired difference
+    involving it assume that calibration transfers to its responses;
+    nothing in the CI or p-value covers that. Until a held-out transport
+    audit PASSes, such a policy is listed in
+    ``metadata["transport_unverified"]``, its diagnostics status is at least
+    WARNING, and one WARNING names it and the labels it borrows. Estimates,
+    intervals, gates and ``significant`` are unchanged.
+    """
+    from ..data.models import _CALIBRATION_DATA_SOURCE
+
+    sources: List[str] = []
+    if calibration_dataset is not None:
+        policy_sources = set()
+        used_external_labels = False
+        for sample in calibration_dataset.samples:
+            if sample.oracle_label is None:
+                continue
+            if sample.metadata.get("row_role") == "evaluation":
+                key = sample.metadata.get("evaluation_key")
+                if isinstance(key, (tuple, list)) and key:
+                    policy_sources.add(str(key[0]))
+            else:
+                used_external_labels = True
+        sources = sorted(policy_sources)
+        if used_external_labels:
+            sources.insert(0, _CALIBRATION_DATA_SOURCE)
+
+    results.metadata["own_oracle_labels_by_policy"] = {
+        policy: int(own_oracle_labels_by_policy.get(policy, 0))
+        for policy in target_policies
+    }
+    results.metadata["calibration_label_sources"] = sources
+    audits = results.metadata.get("transport_audits") or {}
+    unverified = (
+        sorted(
+            policy
+            for policy in target_policies
+            if results._relies_on_transport(policy)
+            and str((audits.get(policy) or {}).get("status", "NOT_CHECKED")) != "PASS"
+        )
+        if calibration_dataset is not None and results.calibrator is not None
+        else []
+    )
+    results.metadata["transport_unverified"] = unverified
+    if not unverified:
+        return
+
+    if results.diagnostics is not None:
+        from ..diagnostics import Status
+        from ..diagnostics.gates import worst_status
+
+        statuses = dict(results.diagnostics.status_per_policy or {})
+        for policy in unverified:
+            statuses[policy] = worst_status(statuses.get(policy), Status.WARNING)
+        results.diagnostics.status_per_policy = statuses
+
+    from ..data.models import _join_names
+
+    borrowed = [p for p in unverified if results._own_label_count(p) == 0]
+    uncorrected = [p for p in unverified if p not in borrowed]
+    parts: List[str] = []
+    if borrowed:
+        single = len(borrowed) == 1
+        parts.append(
+            f"{_join_names(borrowed)} {'has' if single else 'have'} no oracle "
+            f"labels of {'its' if single else 'their'} own"
+        )
+    if uncorrected:
+        routes = sorted({results._point_route(p) or "unknown" for p in uncorrected})
+        parts.append(
+            f"{_join_names(uncorrected)} {'is' if len(uncorrected) == 1 else 'are'} "
+            f"estimated on a route that does not correct with own labels "
+            f"({'/'.join(routes)})"
+        )
+    single = len(unverified) == 1
+    statuses_text = "/".join(sorted({results._transport_status(p) for p in unverified}))
+    logger.warning(
+        "%s: %s, so %s %s %s (transport %s). %s CI, and the CI "
+        "and p-value of every difference involving %s, assume that calibration "
+        "transfers and do not cover the risk that it does not. Before choosing "
+        "between variants: %s",
+        "Unverified calibration transfer" if uncorrected else "Borrowed calibration",
+        "; ".join(parts),
+        "its estimate" if single else "their estimates",
+        "uses" if single else "use",
+        results._calibration_source_phrase(),
+        statuses_text,
+        "Its" if single else "Their",
+        "it" if single else "them",
+        results._transport_actions(unverified),
+    )
+
+
+def _warn_data_quality(
+    raw_fresh_draws: Dict[str, List[Any]],
+    fresh_draws_dict: Dict[str, Any],
+) -> Optional[str]:
+    """Log likely input mistakes; never changes the analysis.
+
+    1. Policy names that collide after strip/casefold and ``_`` -> ``-``
+       (``"gpt_4"`` vs ``"GPT-4"`` are analyzed as two policies).
+    2. Rows without a ``row_id`` or ``draw_idx`` that repeat a
+       ``(policy, prompt_id)``: analyzed as repeated draws of one prompt,
+       which is wrong if they are duplicates (e.g. an export loaded twice).
+    3. Oracle labels present on only one of two or more policies: returned
+       (not logged) so the caller can skip it when the borrowed-calibration
+       warning, which names the same policies, fires.
+    """
+    import re
+
+    from ..data.ingest import read_aliased_field
+
+    policies = sorted(fresh_draws_dict)
+
+    groups: Dict[str, List[str]] = {}
+    for policy in policies:
+        key = policy.strip().casefold().replace("_", "-")
+        groups.setdefault(key, []).append(policy)
+    collisions = [names for names in groups.values() if len(names) > 1]
+    if collisions:
+        logger.warning(
+            "Policy names that differ only in case, surrounding spaces, or "
+            "'_' vs '-' are analyzed as separate policies: %s. If they are the "
+            "same policy, give its rows one exact name.",
+            "; ".join(" vs ".join(repr(n) for n in names) for names in collisions),
+        )
+
+    # Loader-assigned row ids end in ":row:<n>" / ":line:<n>"; only a row_id
+    # the caller supplied marks rows as distinct observations.
+    auto_row_id = re.compile(r":(row|line):\d+$")
+    repeated: Dict[str, Dict[str, int]] = {}
+    for policy, records in raw_fresh_draws.items():
+        counts: Dict[str, int] = {}
+        # No truth test: records may be a numpy array or pandas Series.
+        try:
+            iterable = iter(records if records is not None else ())
+        except TypeError:
+            continue
+        for record in iterable:
+            if not isinstance(record, dict):
+                continue
+            try:
+                row_id = read_aliased_field(record, "row_id")
+                draw_idx = read_aliased_field(record, "draw_idx")
+                prompt_id = read_aliased_field(record, "prompt_id")
+                if prompt_id is None:
+                    prompt_id = read_aliased_field(record, "prompt")
+            except ValueError:
+                continue
+            if draw_idx is not None or prompt_id is None:
+                continue
+            if row_id is not None and not auto_row_id.search(str(row_id)):
+                continue
+            counts[str(prompt_id)] = counts.get(str(prompt_id), 0) + 1
+        dupes = {pid: n for pid, n in counts.items() if n > 1}
+        if dupes:
+            repeated[str(policy)] = dupes
+    if repeated:
+        details = []
+        for policy, dupes in sorted(repeated.items()):
+            example_id, example_n = sorted(dupes.items())[0]
+            details.append(
+                f"{policy}: {len(dupes)} prompt_id(s), e.g. {example_id!r} x{example_n}"
+            )
+        logger.warning(
+            "Repeated (policy, prompt_id) rows without a row_id: %s. They are "
+            "analyzed as repeated draws of the same prompt (clustered together). "
+            "If they are duplicates (e.g. the same export loaded twice), remove "
+            "them; give each row a unique row_id (or draw_idx) to mark intended "
+            "repeats.",
+            "; ".join(details),
+        )
+
+    if len(policies) >= 2:
+        label_counts = {
+            policy: sum(
+                1
+                for sample in fresh_draws_dict[policy].samples
+                if sample.oracle_label is not None
+            )
+            for policy in policies
+        }
+        labeled = [policy for policy in policies if label_counts[policy] > 0]
+        if len(labeled) == 1:
+            only = labeled[0]
+            others = [policy for policy in policies if policy != only]
+            return (
+                f"Oracle labels are present on only 1 of {len(policies)} "
+                f"policies ({only} has {label_counts[only]}; "
+                f"{', '.join(others)} {'has' if len(others) == 1 else 'have'} "
+                "none). If you can rate every policy, label a random sample of "
+                "each (>=20) so each estimate is corrected by its own labels."
+            )
+    return None
 
 
 def _attach_transport_audits(
@@ -1007,8 +1389,11 @@ def _attach_transport_audits(
 
             if canonical.get("oracle_label") is None:
                 raise ValueError(
-                    f"Transport probe {index} for policy {policy!r} is "
-                    f"missing oracle field {oracle_field!r}."
+                    f"Transport probe {index} for policy {policy!r} has no "
+                    f"label in oracle field {oracle_field!r} (missing, None or "
+                    "NaN). Every probe needs a real label: unlike evaluation "
+                    "rows, where a missing or NaN label means unlabeled, an "
+                    "unlabeled probe cannot audit anything."
                 )
             source_row = (
                 str(canonical["source_id"]),
@@ -1210,10 +1595,64 @@ def _build_label_design(
     return label_design_cls(kind=normalized_kind, propensities=normalized_propensities)
 
 
+def _external_fit_weights(
+    dataset: Dataset, field: str
+) -> Tuple[Optional[np.ndarray], Dict[str, Any]]:
+    """Normalize relative weights after canonical validation and deduplication."""
+    weights: List[float] = []
+    prompts: List[str] = []
+    for sample in dataset.samples:
+        if sample.oracle_label is None:
+            continue
+        value = sample.metadata.get(field)
+        if (
+            isinstance(value, (bool, np.bool_))
+            or not isinstance(value, (int, float, np.integer, np.floating))
+            or not 0 < value <= sys.float_info.max
+        ):
+            raise ValueError(
+                f"calibration_weight_field {field!r} must be a finite positive number "
+                f"on every labeled external row. Row {sample.row_id!r} has {value!r}."
+            )
+        weights.append(float(value))
+        prompts.append(sample.prompt_id)
+
+    normalized = np.asarray(weights, dtype=float)
+    row_ess = prompt_ess = 0.0
+    n_prompts = 0
+    if normalized.size:
+        # Keep a common weight multiplier from changing the ridge penalty.
+        # Dividing by the maximum first avoids overflow in the mean.
+        normalized /= normalized.max()
+        normalized /= normalized.mean()
+        if np.any(normalized == 0):
+            raise ValueError("calibration weights span too wide a range to normalize.")
+        shares = normalized / normalized.sum()
+        _, groups = np.unique(prompts, return_inverse=True)
+        prompt_shares = np.bincount(groups, weights=shares)
+        n_prompts = len(prompt_shares)
+        row_ess = float(1.0 / (shares @ shares))
+        prompt_ess = float(1.0 / (prompt_shares @ prompt_shares))
+    # Uniform historical sampling uses the default solver and model-selection
+    # thresholds exactly. A missing weight vector also represents unit base
+    # weights in calibration provenance and the prompt-cluster bootstrap.
+    fit_weights = None if np.all(normalized == 1.0) else normalized
+    return fit_weights, {
+        "field": field,
+        "normalization": "mean_one_over_labeled_rows",
+        "n_labeled_rows": len(weights),
+        "n_labeled_prompts": n_prompts,
+        "kish_effective_rows": row_ess,
+        "kish_effective_prompts": prompt_ess,
+    }
+
+
 def _build_calibration_provenance(
     dataset: Dataset,
     covariate_names: Optional[List[str]],
     provenance_cls: Any,
+    *,
+    sample_weights: Optional[np.ndarray] = None,
 ) -> Any:
     """Capture the exact labeled rows used by ``calibrate_dataset`` in order."""
     judge_scores: List[float] = []
@@ -1263,6 +1702,7 @@ def _build_calibration_provenance(
         covariates=covariates,
         row_roles=row_roles,
         evaluation_keys=evaluation_keys,
+        sample_weights=sample_weights,
     )
 
 

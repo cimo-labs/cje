@@ -1301,7 +1301,7 @@ class CalibratedDirectEstimator:
         Computed once from the full-data evaluation table (never per
         bootstrap replicate). A passing check lets the residual-corrected
         level escape calibration-map gates (``level_gate_scope``); a failing
-        check keeps the 0.9.1 gates and, for the failures in
+        check keeps the map's gates and, for the failures in
         ``correction_caution``, logs one WARNING (not inside planning's
         measurement loop, ``_quiet_correction_caution``).
         """
@@ -1441,6 +1441,10 @@ class CalibratedDirectEstimator:
         self._correction_checks: Dict[str, Dict[str, Any]] = (
             self._compute_correction_checks()
         )
+        for policy, check in self._correction_checks.items():
+            # Labels that contradict the declared design: never GOOD.
+            if correction_caution(policy, check) is not None:
+                status_per_policy[policy] = Status.WARNING
         for policy in policies:
             card = self._compute_policy_boundary_card(policy)
             if card is None:

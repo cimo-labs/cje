@@ -1,166 +1,340 @@
 ---
 name: cje
-description: Use CJE (pip install cje-eval) to compare policies from judge scores and oracle labels, report calibrated means and paired differences with uncertainty, audit or correct calibration reuse, and plan evaluation or audit-label budgets. Use for eval-harness exports and production judge/outcome records; counterfactual IPS/DR evaluation is outside current CJE.
+description: Use CJE (cje-eval) to compare policies using judge scores and human or observed outcomes, assess calibration drift, plan review budgets, and analyze paired audits on a known sampling frame. Use on eval exports, production evaluations, and proposed models or prompts with their own generated responses.
 ---
 
 # CJE: calibrated LLM-judge evaluation
 
-LLM-judge scores are cheap but can be miscalibrated: in CJE's Chatbot Arena benchmark, naive
-95% CIs built on raw judge scores covered the truth 0% of the time. CJE calibrates the judge
-against a pooled slice
-of ground-truth labels (≥10 independent labeled prompt clusters recommended; 4 is the calibration floor), evaluates every policy at scale,
-and refuses claims the data can't support.
+**For a calibrated policy comparison**, read these stop checks before reporting a number.
+If your tool truncated the output, save it and read the rest in chunks.
 
-**Hard rule: never report a raw judge-score average as a policy comparison or a quality level.**
+- Judge scores only, or fewer than 4 independently labeled prompts: "Blocked: no ground-truth
+  labels yet"; report no number, ranking or pick (hard rule 1).
+- The only labels are ratings users chose to give (stars, thumbs, CSAT): they count as zero
+  labels; "Undecided: the only labels are self-selected" (hard rule 2).
+- Judge models, versions or rubrics differ unevenly by policy: "Not decision-grade" (rule 3).
+- A policy with no labels of its own and no transport `PASS`: "Undecided", with no winner and
+  no lean (hard rule 5).
+- Decide from the paired difference, never from raw judge means or overlapping intervals.
+
+**Choose the analysis from the sampling design (0.10+).** Search the bundled reference for **Sampling designs**.
+
+- A fixed review budget for a binary judge: use `plan_binary_reviews`. Choose `slope` for the human pass-rate gap between judge strata, or `mean` for the overall rate. A declared SD or the default 0.5 suffices for planning.
+- A known finite assignment frame: `weighted_paired_audit` uses one bounded paired endpoint per independent cluster, fixed target masses, and known Bernoulli probabilities for traffic and review. Include unsampled clusters. The calibration label floor does not apply here. A human census identifies the frame mean exactly. Fixed quotas and selected-only logs do not meet the two-stage design.
+- For a historical calibration table, pass `calibration_data`. Known inclusion probabilities give inverse selection weights (1/p) for `calibration_weight_field` with `combine_oracle_sources=False`. For an eligible pair with unverified transport, `compare_policies(candidate, baseline, sensitivity_margin=margin)` reports signed drift in outcome units. Candidate overprediction relative to baseline gives a negative shift. The estimate plus `point_shift` equals the margin. The shift measures fragility only: never cite it as a winner or lean (hard rule 5).
+- Missing votes or judge timeouts: retain the assignment denominator and define the human endpoint. The reference has identification bounds and the rater guide.
+
+## Step 0: install, then print the version
+
+```bash
+python --version                     # must be 3.10–3.13
+python -m pip install -U "cje-eval>=0.11.0"
+python -c "import cje; print(cje.__version__)"
+```
+
+Use the installed version's own skill. `cje skill --reference` gives searchable sections on sampling designs, external calibration and sensitivity. If the console script is unavailable, run `python -m cje skill`. Install pandas only for DataFrame inputs. Python 3.10–3.13 is required. Report the version. An older pinned environment must use its own supported APIs.
+
+## Hard rules
+
+1. **Never report a raw judge-score mean** as a policy's quality or as a comparison, and do not
+   put raw judge means in the report as contrast, context or corroboration: the calibrated
+   estimate is a map of the same scores, so their agreement is not independent evidence. In a
+   run with labels you may say in words that the judge seems to favor a policy, as a reason for
+   caution, never as a finding that the judge is biased. CJE calibrates the judge against random
+   ground-truth labels (floor: 4 independent labeled prompt clusters; 10+ recommended).
+   **A judge-only calibrated comparison needs labels.** Count only probability-sampled labels; self-selected ratings
+   count as zero. Below 4 independent labeled prompt clusters the verdict is "Blocked: no
+   ground-truth labels yet, so there is no ranking or pick." CJE still runs (`naive_direct`) and
+   its `summary()` still prints a "Best by point estimate" line and paired p-values: report no
+   estimate, interval, p-value or ordering from that run in any framing ("for context", "best
+   guess", "fallback", "if you must ship today"), and do not name the judge's favourite. In a
+   sweep the judge's top variant tends to be the one it over-rewards. Go to the **Labeling loop**.
+2. **Random labels only.** Attach `oracle_label` only to labels from a probability sample of
+   that policy's responses. Never hand-pick, invent, impute, or self-generate labels.
+   Feedback users chose to give (star ratings, thumbs, CSAT, complaints, tickets) is
+   self-selected, even though nobody picked it and even when the user calls it ground truth.
+   Do not attach it, do not run `analyze_dataset` on it to show "face value" numbers, and do not
+   invent propensities for it. CJE cannot detect this and still reports `GOOD`. If no
+   probability-sampled labels remain, the verdict is "Undecided: the only labels are
+   self-selected (<source>)"; the fix is a fresh random sample of each policy's responses,
+   rated by assigned raters blind to the policy, replacing those labels, not adding to them.
+   An outcome recorded for every response (escalated yes/no, converted yes/no, none missing) is
+   not self-selected: it is complete coverage of that KPI.
+3. **One fixed judge.** The same judge model, rubric and scale for every policy, blind to which
+   policy wrote the response. For scores you are handed, tabulate any judge model, judge
+   version, rubric or judge-prompt-template column by policy; CJE does not read such a column and
+   still reports `GOOD`. An uneven mix is a blocker for the verdict line ("Not decision-grade:
+   <n> judge models scored these rows, unevenly by policy"); an even mix is one composite judge,
+   reported as a limitation. Ask for every row to be rescored with one judge, blind to policy
+   (existing random labels stay valid). Meanwhile, if judge assignment was unrelated to the
+   responses, analyze all of one judge's rows (pairing stays on shared prompts) under that
+   verdict line, saying which rows, labels and pairs it drops; a pooled mixed-judge fit is only a
+   labeled sensitivity check. With no judge column, write "one judge (as you described) scored
+   every row; the export has no judge column to check", and ask only if something suggests a mix.
+4. **Paired test, not eyeballed CIs.** Decide from the paired difference
+   (`compare_policies("candidate", "baseline")`, or the paired block in `summary()`), never
+   from whether two policies' intervals overlap. A paired CI that includes 0 means the ranking
+   is not established at this sample size. Never state or imply that the policies are equal,
+   close, tied, comparable or within noise, in any section or wording (negated, quoted or in a
+   team summary). Never narrate which policy the point estimate favours or present it alone as
+   the size of the gap. Write instead, in the user's units: "No reliable winner: the paired CI for
+   <B> − <A>, [<lo>, <hi>], allows <A> to be up to <|lo|> better or <B> up to <hi> better." Then
+   size the labels for the declared decision margin (Reporting item 3). If none was supplied,
+   ask "What is the smallest gap on <scale> that would change which one you ship?" No cost or latency tiebreak, even hedged, unless the
+   paired CI lies wholly inside a margin the user declared before seeing results; then say
+   "equivalent within ±<m>" and cost may decide.
+5. **No winner and no lean on borrowed calibration.** A policy with no labels of its own whose
+   transport audit is not `PASS` is never named the winner, said to lead or be ahead, or called
+   "significant", whatever the p-value: its estimate and every difference involving it assume
+   another policy's calibration transfers, which the CI and p-value do not cover, and the true
+   difference can have either sign. The first line: "Undecided: <B> has no
+   labels of its own, so the paired difference <d> [<lo>, <hi>] assumes <A>'s calibration
+   carries over to <B>; the true difference can have either sign." Do not narrate which estimate
+   is higher; say the interval and p-value measure sampling noise only, not whether <A>'s
+   calibration fits <B>. A raw judge gap toward the unlabeled policy, said in words without
+   raw means, is a red flag (the judge
+   may favor its style, and the borrowed calibration cannot see that), not support. Choose
+   one way to resolve this assumption and size it for the desired precision:
+   - Any random labels on that policy's own responses (same prompts, raters blind to policy)
+     can correct its estimate on the augmented route. Twenty is a starting budget for own
+     labels, not an API minimum. Size for precision. The rerun may still say "not
+     established". Ask for the user's practical margin and size against it, never against the
+     borrowed difference; do not frame new labels as confirming a win.
+   - A held-out probe sized with `plan_transport_audits` is for keeping a calibrator across
+     runs; it needs new random labels on that policy's responses too (at least 20 effective
+     prompt clusters, usually more), so it is not a label-free shortcut.
+
+   The same holds for a policy whose own labels go unused on a plug-in route
+   (`use_augmented_estimator=False`, `label_design="targeted_unknown"`). `summary()` marks these
+   `[borrowed calibration]` or `[uncorrected calibration]`, and
+   `results.metadata["transport_unverified"]` lists them.
+6. **Surface every gate, badge and audit state** next to the estimate it qualifies, glossed in
+   plain words. Never bypass, suppress (including by turning logging off), or explain one away
+   to give a cleaner answer.
+
+## Reporting back to the user
+
+Write for a busy reader, in this order, even for a "quick answer":
+
+1. **Verdict, one line, before any number.** One of: "<A> beats <B>"; "No reliable winner: the
+   paired CI includes 0" (hard rule 4); "Undecided: <B> has no labels of its own and its
+   transport is `NOT_CHECKED`" (also `INCONCLUSIVE`, `NOT_GRADED` or `FAIL`; hard rule 5);
+   "Blocked: no ground-truth labels yet" (hard rule 1); "Undecided: the only labels are
+   self-selected" (hard rule 2); "Not decision-grade: <precondition>" (hard rule 3); with a
+   flagged gate, the `decision_note` ("Not decision-ready: ...", hard rule 6). Once nothing
+   above blocks the verdict (own labels on both sides or a transport `PASS`, no flagged gate),
+   compare a ship threshold the user named with the paired CI, not with 0: lower bound above it
+   means ship, a CI straddling it means not shown to clear the bar, an upper bound below it means
+   shown not to clear it. Report the difference once, as candidate − baseline, taking
+   `difference`, `ci_lower` and `ci_upper` from one `compare_policies("candidate", "baseline")`
+   call; `summary()` prints pairs in name order, so never relabel one of its lines.
+2. **Size and uncertainty.** The paired difference with its 95% CI and p-value (say whether
+   adjusted; with one pair, that it is the only comparison), then each policy's calibrated
+   estimate **with its 95% CI**, never a bare point estimate or an unlabeled ±. Name intervals
+   with `dict(zip(results.target_policies, results.ci()))`: with two policies,
+   `lo, hi = results.ci()` unpacks the two policies' intervals, not a lower and upper bound.
+3. **What would make it firm.** New labels: a random sample of that policy's responses on shared
+   prompts, never rows someone picked; 20+ for a policy with none of its own (hard rule 5). When
+   every policy has labels and the paired CI includes 0, ask for the smallest gap g that matters
+   and give a number: as a rough lower bound, m_needed ≈ m_now × (2.8 × SE_now / g)² labels per
+   policy for 80% power at two-sided α = 0.05 (SE_now = the pair's `se_difference`, or its CI
+   width / 4). Report m_needed − m_now more labels, capped at the unlabeled rows left; say
+   plainly when g is out of reach without new prompts, and that the rerun can still come back
+   not established. A boundary flag needs more random labels within judge-score strata that
+   reach the range the warning names (unequal rates: `known_propensity`). For a real plan, use
+   the **Planning flow**.
+4. **Limitations, on every run, even when everything passes.** One line each:
+   - Status and gates per policy, each glossed in a clause the user could paste into a decision
+     doc: `GOOD` "the estimator's own checks passed; they do not test how labels were chosen or
+     which judge scored"; boundary card OK "the labeled rows cover the judge-score range the
+     estimate uses"; `decision_ready` (its `decision_note` in your words, as candidate − baseline)
+     "the top policy beats every
+     other in the paired test and no gate blocks it"; df "set by the number of labeled prompts,
+     which limit precision". `NOT_CHECKED` on a policy with its own labels (route `augmented` or
+     `direct_oracle`): "not needed: its estimate is corrected by its own random labels", and
+     nothing more about
+     transport; on a borrowed policy: "nobody has checked that <A>'s calibration fits <B>".
+   - Labels: how they were chosen, credited to the user when they said it ("the random <n> you
+     described; label rates are even across judge-score fifths, which fits that but cannot prove
+     it"). Do not re-ask facts the user stated and the data agree with.
+   - Judge: which judge scored the rows (hard rule 3). The `cje-eval` version. In the last line,
+     the saved analysis script and results file. Leave method keys such as `paired_if_oua` out.
+
+Plan the analysis sample and stopping rule before collection; repeated looks require an
+appropriate sequential design.
 
 ## Decide the flow
 
-- Planning labels to resolve a residual transport audit → **Audit budget** in `reference.md`;
-  use `plan_transport_audits`, not the evaluation-power planner.
-- Planning a future evaluation (sample size, label budget, detectable effect, or power) →
-  **Planning flow**. Existing data and only a comparison requested? Use the analysis routes
-  below; planning is optional, not a prerequisite.
-- No judge scores at all → **Step 0** below, then continue.
-- Complete oracle coverage for one sample → `calibrated_mean_ci` returns the direct oracle
-  mean without fitting a calibrator. The four-cluster calibration floor does not apply;
-  one independent cluster still cannot support a confidence interval.
-- Partial oracle coverage with <4 independent labeled prompt clusters → **Labeling loop**. Do not fabricate labels; do not
-  fall back to raw means (0 labels runs only as a loudly-flagged `naive_direct` fallback, and
-  1–3 labels fall back to the same loudly-flagged UNCALIBRATED `naive_direct` tier in
-  `analyze_dataset`; a calibrator cannot be fit below 4 independent labeled clusters. Treat
-  the run as blocked and never report those numbers. `calibrated_mean_ci` raises a
-  `ValueError` below this floor when calibration is needed).
-- 4–9 independent labeled prompt clusters → runs, but calibration folds auto-reduce with a warning and CIs are noisier.
-  Report results as provisional and run the labeling loop toward ≥10.
-- ≥10 independent labeled prompt clusters, two or more policies → **Canonical flow** (`analyze_dataset`).
-- One sample of scores, want a calibrated mean + CI → `calibrated_mean_ci`.
-- Reusing a previously fitted calibrator on new data (new month/domain/policy family) →
-  check fit/version provenance, then **Transport audit**.
-- A transport audit failed and representative target labels are available → **Correction**
-  in `reference.md`. Audit-only probes do not change the estimate. Before relying on a
-  corrected level, read `results.metadata["correction_checks"][policy]["failed"]`: an empty
-  list means the labels passed the design check; any code means the map gates still apply.
-- Existing production judge/outcome records → **Production outcomes** in `reference.md`;
-  distinguish calibration data, observed evaluation responses, and counterfactual OPE.
-- Counterfactual estimates for unobserved policy outputs (IPS/DR) → not this library; `pip install "cje-eval==0.3.*"`
-  (Python ≤3.12). Predicting one response's score → not CJE (conformal methods).
+- Labels already exist (eval export, audit, production feedback) → first establish how each was
+  chosen (**Reshape the user's data**); count only probability-sampled labels toward the 4- and
+  10-cluster thresholds below.
+- Judge-only or 1–3 independent labeled prompts in a calibration fit → **Blocked** (hard rule 1). Treat raw fallback output as diagnostic only. Seek independent labels.
+- Only self-selected ratings → **Undecided** (hard rule 2). Draw a random labeled sample.
+- 4–9 independent labeled prompt clusters → runs with fewer calibration folds and noisier CIs;
+  report results as provisional and label toward ≥10.
+- ≥10 independent labeled prompt clusters, two or more policies → **Canonical flow**
+  (`analyze_dataset`). One sample → `calibrated_mean_ci`; with complete oracle coverage it
+  returns the direct oracle mean without fitting a calibrator (one cluster still cannot
+  support a CI).
+- Planning power or the MDE of a future policy comparison → **Planning flow**; labels for a residual transport audit →
+  **Audit budget** in `reference.md`. With existing data and only a comparison asked, skip it.
+- No judge scores at all → **Produce judge scores** below, then continue.
+- Reusing a previously fitted calibrator on new data (new month/domain/policy family) → check
+  fit/version provenance, then **Reusing a calibrator**. A failed audit with representative
+  target labels available → **Correction** in `reference.md`; audit-only probes do not change
+  the estimate.
+- Existing production judge/outcome records → **Production outcomes** in `reference.md`.
+- For a new model or prompt, generate its own responses on representative prompts and compare with the current policy. Use hard rule 5 for an unlabeled candidate.
+- Legacy off-policy IPS/DR from another policy's logs requires `cje-eval==0.3.*` on Python ≤3.12.
 
-## Planning flow: size a future evaluation
+## Planning flow: power a future policy comparison
 
-1. Establish the comparison, target population, practical effect size and its units, desired
-   power, significance level, and budget. Record judge-score and oracle-label costs explicitly;
-   distinguish the planner's allocation from additional candidate-policy, pilot, and transport-
-   probe costs.
-2. Use a probability-sampled pilot from the base policy where calibration will be learned.
-   Variance fitting typically needs roughly 200+ independent prompts and 100+ randomly sampled
-   oracle labels, with enough labeled and unlabeled data to vary both sample size and label
-   count. The 10–25-label loop below starts calibration; it is not a sufficient planning pilot.
-   With no suitable pilot, request one. Simulated variance models are optional sensitivity
-   scenarios, clearly labeled as assumption-based, not evidence from the user's evaluation.
-3. Follow `reference.md` §Planning: fit the variance model; inspect fit quality and warnings;
-   then use `plan_evaluation` for a fixed budget or `plan_for_mde` for a target effect.
-   A failed fit, `fit_ok=False`, or unresolved pilot sampling problem means the allocation is
-   unreliable: explain what pilot evidence is missing rather than presenting a firm plan.
-4. Report planned samples and labels, modeled cost, projected MDE/power, and assumptions.
-   The planner uses independent-policy variance and asymptotic-normal critical values.
-   Positive shared-prompt covariance makes the independence assumption conservative, but this
-   is not a design-specific paired-power calculation or a guaranteed finite-sample result.
-5. Save the plan before collection. Once data arrive, run the canonical analysis and read its
-   realized intervals, comparisons, and gates. Report departures from the plan; do not describe
-   projected power as achieved power.
+1. Establish the comparison, target population, practical effect size and its units, power,
+   significance level, and budget. Record judge-score and label costs; say what the budget
+   covers (response generation, the pilot and transport probes are separate).
+2. Use a probability-sampled pilot from the base policy where calibration will be learned:
+   roughly 200+ independent prompts and 100+ random labels (say so when a pilot only just meets
+   this). The labeling loop below is not a planning pilot. With no suitable pilot, request one.
+3. Follow `reference.md` §Planning: convert the pilot with the rubric's declared endpoints
+   (never its observed min and max), fit the variance model, then use `plan_evaluation` for a
+   fixed budget or `plan_for_mde` for a target effect. Keep logging on for every fit,
+   sensitivity refits included, and report `fit_ok` and any "measurement cells were clamped"
+   warning. A failed fit, `fit_ok=False`, or an unresolved pilot sampling problem means no firm
+   plan: explain what pilot evidence is missing.
+4. Open with a one-line budget verdict ("Does not fit: <total> across <k+1> policies against
+   <budget>; <budget> buys an MDE of <x>"). The planner sizes ONE policy: 2 candidates plus a
+   baseline are 3 policies, so plan at `budget=B/3` and multiply responses, labels and cost by 3.
+   Report per-policy counts, the total, projected MDE and power in the user's units, the pilot's
+   size, fit warnings, and the assumptions (independent-policy variance, asymptotic-normal
+   critical values: optimistic at small label counts, not a paired-design calculation). With k
+   comparisons and family-wise control, also show the plan at `alpha=0.05/k`. Report the
+   equal-allocation result first; label any reallocation as your own.
+5. Save the plan before collection. Once data arrive, run the canonical analysis and report
+   departures from the plan; never describe projected power as achieved power. Planning does not
+   establish representative labeling or calibration transport.
 
-Planning does not establish representative labeling or calibration transport. Passing
-diagnostics cannot prove every assumption behind a statistical claim.
+## Produce judge scores
 
-## Step 0: no judge scores yet
-
-Produce them first: pick ONE fixed judge model and a short rubric, and score every policy's
-outputs identically; same rubric, same scale, and the judge must not see which policy wrote the
-response. Any bounded scale works (a 1–5 rubric is typical); record one `judge_score` per
-response. If the judge shares a model family with some candidates but not others (including
-yourself), expect asymmetric self-preference bias; it favors those candidates in the ranking,
-and calibration corrects it only where oracle labels exist. Make sure labels or held-out
-probes cover the advantaged policies. Then continue below.
+Pick ONE fixed judge model and a short rubric, and score every policy's outputs identically;
+same rubric, same scale, and the judge must not see which policy wrote the response. Any bounded
+scale works (a 1–5 rubric is typical); record one `judge_score` per response. A judge that
+shares a model family with some candidates (or with you) favors them; calibration corrects that
+only where labels exist, so label or probe the advantaged policies. Then continue below.
 
 ## Reshape the user's data
 
-Target shape: `fresh_draws_data={policy_name: [records]}` where each record is
-`{"prompt_id": ..., "judge_score": ..., "oracle_label": ...}`; each record requires `prompt_id`
-or nonempty `prompt` text from which CJE can derive it. Reuse the same prompt ID across
-policies and repeated responses to preserve pairing and dependence clusters; a response ID
-is a separate identity. `judge_score` is required (any bounded scale, auto-normalized; pass 0–100 or
-Likert as-is), `oracle_label` optional (`None`/`NaN`/missing = unlabeled). For Langfuse, use
-the existing bridge before writing custom joins; see **Langfuse** in `reference.md`. For other
-formats, convert CSV/JSON exports while preserving response identity, missing labels, and
-sampling provenance. Files on disk (`fresh_draws_dir`) and separate labeled logs
-(`calibration_data_path`) also work; see `reference.md`.
+Target shape: `fresh_draws_data={policy_name: [records]}`, each record
+`{"prompt_id": ..., "judge_score": ..., "oracle_label": ...}` (`prompt_id`, or `prompt` text it
+can be derived from, is required). Reuse the same prompt ID across policies and repeated
+responses to keep pairing and clusters. Pass any bounded scale as-is and declare the endpoints
+the user states with `fresh_judge_scale=(lo, hi)` and `fresh_oracle_scale=(lo, hi)`, never the
+observed range, and describe results on that scale. Undeclared, values outside [0, 1] are
+normalized by their observed min and max; estimates, CIs and differences come back in label
+units either way. Declaring validates the range, sets the `Calibration coverage (±t)` tolerance
+(10% of the range) and fixes what [0, 1] means for planning. `oracle_label` `None` or missing =
+unlabeled: convert pandas blanks first (`df.astype(object).where(df.notna(), None)`) and never
+pass `on_invalid="drop"` to get past a validation error (it deletes rows). Langfuse, CSV,
+`fresh_draws_dir` and `calibration_data_path` recipes are in `reference.md`; keep response
+identity, missing labels and sampling provenance.
+
+Before analysis, check what CJE cannot:
+
+- **How each existing label was chosen.** If the user has not said, read any label-source
+  column and ask; labels nobody can account for count as not random. Attach `oracle_label`
+  only for labels from a probability sample of that
+  policy's rows: simple random (the default `label_design="representative"`) or random within
+  strata at recorded rates (`label_design="known_propensity"` with `label_propensities`, a
+  probability in (0, 1] for every row of every policy). Leave out labels chosen for the
+  response's quality with unknown inclusion probabilities (complaints or hand-picked failures): they pass every gate without warning and can reverse a comparison;
+  `label_design="targeted_unknown"` does not repair them. Self-selected user feedback is never a
+  probability sample (hard rule 2). One-line check: the label rate by judge-score quintile within
+  each policy, with a chi-square test, not by eye. Rates that track the judge score beyond chance
+  mean selection. Different rates across policies are fine when each policy's labels were drawn
+  at random from its own rows; ask why they differ. Even rates do not prove randomness.
+- **Judge identity.** Tabulate the judge columns by policy (hard rule 3).
+- **Policy names, duplicates and coverage.** Print each policy with its row count; names are
+  exact (`production` and `production ` are two policies), so merge variants only after the user
+  confirms. Give each record a unique `row_id` (the harness run ID, never the `prompt_id`) or
+  re-exported duplicates count twice. Policies that answered different prompts are compared over
+  different prompt mixes, and a prompt with k responses counts k times; score refusals and
+  errors as that policy's responses. Act on `analyze_dataset`'s warnings; they change nothing.
+  Details: **Your own data** in `reference.md`.
 
 ## Canonical flow: compare policies
 
-Install with `pip install cje-eval` (Python 3.10–3.13). Record the package version and the
-version that fitted any reused calibrator. **When upgrading to 0.8.0, refit pre-0.8.0 saved two-stage calibrators
-from retained inputs before reuse** to rebuild empirical-rank boundaries with corrected
-arithmetic. If fit provenance is unknown, refit from retained inputs rather than assuming
-compatibility. See [the release notes](https://github.com/cimo-labs/cje/releases/tag/v0.8.0).
-
-Adapt this synthetic example to the user's data; it demonstrates the API, not sufficient
-power for a real evaluation:
+Install as in **Step 0** and record the package version. Adapt this synthetic example to the
+user's data; it demonstrates the API, not sufficient power for a real evaluation:
 
 ```python
 from cje import analyze_dataset
 
-# Two policies, gpt-5.6 vs fable-5, each answered the same 20 prompts.
-# A separate fixed judge model scored all 40 responses; human raters
-# labeled a random half of gpt-5.6's (None = not labeled).
+# Synthetic data: two policies, production vs candidate, each answered the same
+# 20 prompts. A separate fixed judge model scored all 40 responses; human
+# raters labeled 10 of production's (None = not labeled).
 judge_scores = {
-    "gpt-5.6": [0.62, 0.68, 0.72, 0.76, 0.79, 0.83, 0.85, 0.88, 0.91, 0.95,
+    "production": [0.62, 0.68, 0.72, 0.76, 0.79, 0.83, 0.85, 0.88, 0.91, 0.95,
                 0.64, 0.69, 0.73, 0.77, 0.80, 0.84, 0.87, 0.89, 0.92, 0.94],
-    "fable-5": [0.70, 0.74, 0.75, 0.78, 0.81, 0.83, 0.86, 0.90, 0.93, 0.94,
+    "candidate": [0.70, 0.74, 0.75, 0.78, 0.81, 0.83, 0.86, 0.90, 0.93, 0.94,
                 0.72, 0.76, 0.79, 0.80, 0.84, 0.85, 0.88, 0.89, 0.91, 0.95],
 }
 human_labels = [0.55, 0.60, 0.70, 0.74, 0.75, 0.80, 0.90, 0.92, 0.88, 0.97,
                 None, None, None, None, None, None, None, None, None, None]
 
-# gpt-5.6's labeled slice calibrates the judge for BOTH policies. Reusing
-# that map for fable-5 is an assumption; the output flags it as
-# "residual transport NOT_CHECKED" until a held-out probe audit grades it.
 draws = {
-    "gpt-5.6": [
+    "production": [
         {"prompt_id": f"q{i:02d}", "judge_score": s, "oracle_label": y}
-        for i, (s, y) in enumerate(zip(judge_scores["gpt-5.6"], human_labels))
+        for i, (s, y) in enumerate(zip(judge_scores["production"], human_labels))
     ],
-    "fable-5": [
+    "candidate": [
         {"prompt_id": f"q{i:02d}", "judge_score": s}
-        for i, s in enumerate(judge_scores["fable-5"])
+        for i, s in enumerate(judge_scores["candidate"])
     ],
 }
 results = analyze_dataset(fresh_draws_data=draws)
+
+# Estimates, then the paired test of candidate vs production on the shared
+# prompts (decide from that, not by comparing the two intervals by eye).
 print(results.summary())
 ```
 
-`summary()` reports each policy's calibrated estimate with a 95% CI, the best policy, and
-its limitations. A policy with no calibration labels of its own still depends on the
-shared-calibration assumption; grade residual transport separately with held-out oracle
-probes and a predeclared practical margin. For programmatic access use `results.estimates`,
-`results.ci()`, and `results.metadata["target_policies"]`.
+`summary()` prints each policy's calibrated estimate with a 95% CI, the best by point estimate
+(not a test), the paired differences with unadjusted CIs and p-values, their `[gate-flagged]`,
+`[borrowed calibration]` or `[within transport margin]` marks, and "No reliable winner" or "No
+decision-ready winner" when every printed pair supports that. The quickstart's `candidate` is
+the borrowed case: by hard rule 5 its comparison is undecided. `results.target_policies` is
+sorted by name, not input order; `estimates`, `ci()` and integer indices follow it.
 
 ## Read the gates before reporting
 
 ```python
 status = results.diagnostics.overall_status          # GOOD | WARNING | CRITICAL
-refused = results.diagnostics.refuse_level_policies  # REFUSE-LEVEL badges, minus residual-corrected exemptions
+refused = results.diagnostics.refuse_level_policies  # REFUSE-LEVEL, not label-corrected
 gates = results.metadata["reliability_gates"]        # {policy: {"flagged": bool, ...}}
-verdict = results.compare_policies(0, 1)             # difference, CI, p-value for pairwise claims
+pols = results.target_policies                       # sorted by name, NOT your dict order
+cis = dict(zip(pols, results.ci()))                  # {policy: (lo, hi)}
+routes = dict(zip(pols, results.metadata["point_estimator"]["routes"]))  # augmented = own labels
+pairs = results.compare_all_policies()               # difference = policy1 - policy2
+verdict = results.compare_policies("candidate", "base")  # candidate - base
+best = results.best_policy()                         # .decision_ready, .decision_note
 ```
 
-Use `results.compare_policies(i, j)` for pairwise claims and surface the highest point estimate
-with its diagnostics rather than silently substituting another policy. Do not rely on eyeballed
-point estimates. The default analytic path combines the paired sampling SE with the
-oracle-jackknife variance of the difference (`method: "paired_if_oua"`); an explicit bootstrap
-run uses the joint replicate matrix (`method: "paired_bootstrap"`). Report the `method` key's
-basis if asked how the p-value was computed. For
-many-pair audits use `results.compare_all_policies(adjust="bh")` (adds Benjamini-Hochberg
-`p_adjusted`/`significant_adjusted`). Boundary cards per policy are OK / CAUTION / REFUSE-LEVEL.
+`decision_ready` is True only when the winner beats every other usable policy in the paired
+comparison (by more than any PASS audit's `delta_max` it relies on), with no transport-unverified
+or gate-flagged policy involved and no gate demotion; its per-pair tests are unadjusted on
+purpose (an intersection-union test; for many-pair audits use `compare_all_policies(adjust="bh")`).
+It covers CJE's statistical checks only: write "decision-ready on CJE's checks, assuming <random
+labels, one judge, blind raters>". A demotion is never a decision, and `significant` (only
+`p_value < alpha`) never overrides hard rule 5.
+
+`overall_status` GOOD and unflagged gates mean the estimator's diagnostics passed, not that
+labels were random, one judge scored every row, or a decision is supported; never write "ready
+for decision" or "no data-quality problem" from them. Boundary cards are OK / CAUTION /
+REFUSE-LEVEL: a scalar badge never shows that a ranking survives, and a REFUSE-LEVEL policy gets
+no absolute quality number. In a calibrated run with a flagged gate, still surface the highest
+point estimate with its limitation adjacent and never substitute another policy (hard rules 1
+and 5 still apply). After a transport `FAIL`, base no
+decision on the unchanged map; a failed level audit alone does not disprove a ranking
+(**Correction** in `reference.md`).
 
 ## One sample: calibrated mean with CI
 
@@ -171,133 +345,42 @@ result = calibrated_mean_ci(judge_scores, oracle_labels)  # NaN in oracle_labels
 print(result.summary())
 ```
 
-Pass `cluster_ids` when there are multiple responses per prompt. With partial oracle
-coverage, check that `result.calibrator` is not `None` before reusing it for a transport
-audit; complete coverage reports the direct oracle mean without fitting a calibrator.
-Full signature in `reference.md`.
+Pass `cluster_ids` when there are multiple responses per prompt. Check that `result.calibrator`
+is not `None` before reusing it; complete coverage fits none. Full signature in `reference.md`.
 
 ## Reusing a calibrator
 
-Check version/fit provenance as above. Before relying on calibration transport for a new
-time period, domain, or policy family, audit with held-out, probability-sampled probes.
-Without probes, retain `NOT_CHECKED` as an unresolved assumption, not an observed failure.
-Use at least 20 effective independent clusters and size the probe
-for the desired interval width. For high-level analyses, pass the probes with the run so the
-state is preserved in results and a `FAIL` gates the estimate when its level depends on that map
-(plug-in routes, or a correction that fails `metadata['correction_checks']`):
-
-```python
-from cje import TransportAuditConfig
-
-transport = TransportAuditConfig(
-    probes_by_policy={"candidate": held_out_probe_rows},
-    delta_max_by_policy={"candidate": 0.03},
-    family_size=n_groups,
-)
-results = analyze_dataset(fresh_draws_data=draws, transport=transport)
-```
-
-For an already fitted calibrator, use the array primitive:
-
-```python
-from cje import transport_audit
-
-diag = transport_audit(
-    probe_scores,
-    probe_labels,
-    calibrator,
-    delta_max=0.03,
-    cluster_ids=prompt_ids,
-    family_size=n_groups,
-)
-```
-
-`PASS` means the simultaneous residual CI is wholly inside the declared margin. `FAIL` means
-it is wholly outside (graded even below the 20-effective-cluster floor; a policy cannot
-escape a FAIL by supplying too small a probe). Boundary overlap or too few effective clusters is `INCONCLUSIVE`;
-no margin is `NOT_GRADED` and can never PASS or FAIL. These verdicts do not replace the
-separate scalar support card. A policy without a supplied probe is recorded as `NOT_CHECKED`
-rather than silently treated as a pass.
+Refit from retained inputs any two-stage calibrator saved before 0.8.0 or of unknown
+provenance. Before relying on a calibrator for a new period, domain or policy family, audit it
+with held-out, probability-sampled probes (at least 20 effective independent clusters), via
+`TransportAuditConfig` in `analyze_dataset` or `transport_audit` (code in `reference.md`).
+Probes must be labels the calibrator was not fit on; give every record an `observation_id` so
+`analyze_dataset` raises on overlap. Ask the user for the margin
+`delta_max` before seeing probe results, in the units of `results.estimates`; with none, report
+`NOT_GRADED`. `PASS` = the simultaneous residual CI is wholly inside the margin; `FAIL` = wholly
+outside (graded even below 20 clusters); otherwise `INCONCLUSIVE`. A policy without a probe is
+`NOT_CHECKED`: an unresolved assumption, never a pass and never an observed failure.
 
 ## Labeling loop: when labels are missing or short
 
-Drive it yourself: select 10–25 items for the user to label; **random within judge-score
-strata**, so the slice stays a probability sample while covering the score range
-(score-range coverage is what prevents REFUSE-LEVEL later; labeling only the top-scored
-items is the classic mistake; see `label_design` in `reference.md` if strata are sampled
-unevenly). Ground truth = human judgment, expert review, or a downstream KPI.
-A trusted stronger model can also serve; the estimate then targets that model's judgment, so
-say so when reporting. Labels may all sit in one policy. Then run the canonical flow.
-For prospective sample-size or label-budget decisions, use the separate **Planning flow**
-above; do not treat this starter batch as a sufficient variance-fitting pilot.
-
-## Reporting limitations
-
-- **Too few pooled labels**: 0 labels fall back to raw judge means marked `naive_direct` with a
-  loud warning; never report those naive numbers as the answer. 1–3 labels also fall back to
-  the same loudly-flagged UNCALIBRATED `naive_direct` tier in `analyze_dataset` (a calibrator
-  cannot be fit below 4 independent labeled clusters; all policies gate-FLAGGED); treat the
-  run as blocked and never report those numbers; `calibrated_mean_ci` raises a `ValueError`
-  for <4 independent labeled clusters when calibration is needed. Complete oracle coverage
-  in the array API instead returns the direct oracle mean without calibration. With 4–9
-  independent labeled clusters, folds reduce; report the CIs as noisier and provisional,
-  and recommend ≥10. Never fabricate, impute, or self-generate oracle labels to
-  get past the floor; run the labeling loop.
-- **REFUSE-LEVEL badge on a policy**: never state an absolute quality number for that policy.
-  The scalar badge does not establish ranking validity; use the paired comparison and separate
-  residual/covariate evidence for any ranking claim. Exception: a card with
-  `applies_to_current_estimate: false` describes the calibration map, not the reported level
-  (a complete-oracle mean, or a residual correction that passed its design check).
-- **Flagged diagnostic evidence**: still surface the highest point estimate, with its limitation
-  adjacent. Do not silently substitute a different policy estimand.
-- **Transport FAIL**: keep the requested point estimate visible with the failed assumption;
-  do not base a decision on the unchanged calibration map. Consider representative target-label
-  correction (reference §Correction). A failed level audit alone does not disprove a ranking;
-  a ranking claim needs evidence about the difference in policy mean residuals. A corrected
-  policy whose design check passes is not flagged (`gate_exemption: "residual_corrected"`);
-  report the FAIL as evidence about the map, not about its corrected estimate.
-- Surface gate/diagnostic status alongside every estimate. Never bypass, suppress, or explain
-  away a gate to give the user a cleaner answer.
-
-## Reporting back to the user
-
-Give: each policy's calibrated estimate **with its 95% CI** (never a bare point estimate); the
-pairwise verdict from `compare_policies` (difference, CI, p-value); gate status per policy; and
-for any limited claim, the one-line reason plus the concrete fix (e.g. "collect labels in the
-0.6–0.95 judge-score range"). Never infer that a ranking survives from a scalar support badge. Overlapping marginal CIs
-do not establish equivalence; use the paired difference and a predeclared practical margin
-for an equivalence claim. Plan the analysis sample/stopping rule before collection; repeated
-looks require an appropriate sequential design.
+Drive it yourself. To compare policies, pick 20+ prompts by simple random sampling and label
+every policy's response on them (4 variants × 20 = 80 ratings; default `label_design`),
+including variants the judge scores low: judge bias can make a low-scored variant the true
+best. Give raters the response only (no policy name, no judge score), shuffled. For one policy,
+or if you stratify, sample at random within that policy's judge-score strata and declare
+unequal rates with `label_design="known_propensity"`; covering the score range prevents
+REFUSE-LEVEL later, and labeling only the top-scored items is the classic mistake. Ground truth
+= human judgment, expert review, or a downstream KPI; a trusted stronger model can serve, and
+the estimate then targets that model's judgment, so say so. Size own-label purchases for precision. A transport PASS
+requires at least 20 effective independent probe clusters. Labels may all sit in one policy, but then hard rule 5
+applies. Then run the canonical flow.
 
 ## Save an auditable run
 
-Leave an executable analysis script and an output directory, not only a chat summary. Save:
+Leave an executable analysis script and an output directory, not only a chat summary: inputs
+or their locations with checksums, the label-selection design, judge and rubric versions,
+excluded records, Python and `cje-eval` versions, seeds, declared scales, `results.to_dict()`
+or the fields of the returned planning/audit dataclass, and every warning and gate state. Full list in `reference.md` §Audit
+exports.
 
-- Inputs or retained locations plus checksums; prompt/cluster identifiers; sampling and label-
-  selection design (including inclusion probabilities when applicable); label source and
-  target meaning; judge/rubric versions; and any excluded records.
-- Python and `cje-eval` versions, exact configuration and random seeds, declared score scales,
-  effect/power/alpha/cost settings, and sampling/calibration assumptions marked known or
-  unresolved. Preserve the plan, fitted variance components, fit quality, and warnings.
-- `plan.to_dict()` when planning; `results.to_dict()` for the comparison; explicit requested-
-  alpha policy intervals and pairwise results; diagnostics, gates, and transport verdicts.
-  Do not discard a warning or failed gate when saving the run.
-- The rerun command, environment requirements, and a short readout of what the evidence does
-  and does not support. See `reference.md` for result-export limits.
-
-These are files the agent assembles using existing APIs, not a new CJE audit API. Keep source
-inputs available for reruns; a checksum alone is not the data. “Auditable” means the evidence
-and analysis can be inspected and reproduced, not that their assumptions are guaranteed.
-
-## Pitfalls
-
-| Pitfall | Instead |
-|---|---|
-| Averaging raw judge scores to compare policies | `analyze_dataset`; naive CIs had 0% coverage in the Arena benchmark |
-| Buying labels under every policy | Labels pool; one calibration can serve every policy; but grade that transfer with held-out probes before relying on it |
-| Reusing last month's calibrator silently | Held-out `transport_audit` with an explicit margin and at least 20 effective clusters |
-| Rescaling Likert/0–100 scores before calling | Pass as-is; bounded scales auto-normalize |
-| Fitting calibration with <4 independent labeled prompt clusters, or inventing labels | Treat the flagged `naive_direct` fallback as blocked and run the labeling loop. The array API raises when partial coverage needs calibration; complete oracle coverage can use the direct oracle mean. |
-
-Full signatures, `fresh_draws_dir`/CLI usage, planning API, diagnostics glossary, and
-troubleshooting: read `reference.md` in this directory.
+Find the API signatures, CSV/pandas recipes, planning and audit guides in `cje skill --reference`.

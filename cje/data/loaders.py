@@ -6,13 +6,25 @@ following the Single Responsibility Principle.
 
 import json
 import logging
-from typing import List, Dict, Any, Optional
+import math
+from collections.abc import Hashable, Iterable, Sequence
+from typing import (
+    List,
+    Dict,
+    Any,
+    Literal,
+    Optional,
+    Protocol,
+    Union,
+    runtime_checkable,
+)
 from pathlib import Path
 import numpy as np
 
 from .ingest import (
     canonicalize_record,
     deduplicate_canonical_records,
+    log_nan_labels_as_unlabeled,
     require_prompt_identity,
 )
 from .models import Dataset, Sample
@@ -26,6 +38,26 @@ from .normalization import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@runtime_checkable
+class _RecordTable(Protocol):
+    """The pandas DataFrame operations needed to read a row-oriented table."""
+
+    @property
+    def columns(self) -> Iterable[Hashable]: ...
+
+    def to_dict(self, *, orient: Literal["records"]) -> List[Dict[Any, Any]]: ...
+
+
+CalibrationRecords = Union[Sequence[Dict[str, Any]], _RecordTable]
+
+
+def _is_missing_cell(value: Any) -> bool:
+    """True for a DataFrame blank: None, a float NaN, pandas NA or NaT."""
+    if value is None or type(value).__name__ in ("NAType", "NaTType"):
+        return True
+    return isinstance(value, (float, np.floating)) and math.isnan(value)
 
 
 class DatasetLoader:
@@ -78,7 +110,7 @@ class DatasetLoader:
             "oracle_field": oracle_field,
         }
         self._source_id = "in_memory:dataset"
-        # Corrupt/non-object JSONL lines dropped before record conversion
+        # Malformed source rows dropped before canonical record conversion
         # (explicit on_invalid="drop" only); counted into n_invalid_dropped.
         self._n_source_dropped = 0
 
@@ -127,6 +159,58 @@ class DatasetLoader:
                     record["_cje_row_id"] = f"{self._source_id}:line:{line_num}"
                     data.append(record)
         return self._convert_raw_data(data, target_policies)
+
+    def load_from_records(
+        self, records: CalibrationRecords, target_policies: Optional[List[str]] = None
+    ) -> Dataset:
+        """Load separate calibration records using the JSONL validation contract.
+
+        Accept a sequence of record dicts or a DataFrame with unique columns.
+        Row order supplies the source-local fallback identity; explicit row and
+        source IDs take precedence. The input records and table are left intact.
+        """
+        if isinstance(records, _RecordTable):
+            columns = list(records.columns)
+            if len(columns) != len(set(columns)):
+                raise ValueError("calibration_data DataFrame columns must be unique")
+            # Blank cells come back as NaN, None or pandas NA. Drop them so a
+            # table built from records with optional fields reads like those
+            # records (and the JSONL file): a missing prompt_id must not
+            # become the shared cluster "nan".
+            records = [
+                {k: v for k, v in row.items() if not _is_missing_cell(v)}
+                for row in records.to_dict(orient="records")
+            ]
+        if not isinstance(records, Sequence) or isinstance(records, (str, bytes)):
+            raise TypeError(
+                "calibration_data must be a sequence of records or a DataFrame"
+            )
+
+        self._source_id = "external_calibration:records"
+        self._n_source_dropped = 0
+        rows = []
+        for idx, record in enumerate(records):
+            if not isinstance(record, dict):
+                if self.on_invalid == "error":
+                    raise ValueError(
+                        f"Expected a record dict at calibration_data[{idx}], "
+                        f"got {type(record).__name__}"
+                    )
+                logger.warning(
+                    "Dropping non-dict calibration_data[%d] (%s)",
+                    idx,
+                    type(record).__name__,
+                )
+                self._n_source_dropped += 1
+                continue
+            rows.append(
+                {
+                    **record,
+                    "_cje_source_id": self._source_id,
+                    "_cje_row_id": f"{self._source_id}:row:{idx}",
+                }
+            )
+        return self._convert_raw_data(rows, target_policies)
 
     def _check_score_ranges(self, data: List[Dict[str, Any]]) -> None:
         """Hard-fail on judge/oracle values outside [0, 1].
@@ -181,6 +265,8 @@ class DatasetLoader:
         """Convert raw data to Dataset."""
         canonical_records: List[Dict[str, Any]] = []
         n_skipped = 0
+        # NaN labels read as unlabeled: one INFO line per load, not per row.
+        nan_label_counts: Dict[str, int] = {}
         for idx, record in enumerate(data):
             try:
                 canonical_records.append(
@@ -192,6 +278,7 @@ class DatasetLoader:
                         oracle_field=self.oracle_field,
                         prompt_field=self.prompt_field,
                         response_field=self.response_field,
+                        nan_label_counts=nan_label_counts,
                     )
                 )
             except (KeyError, TypeError, ValueError) as e:
@@ -200,11 +287,12 @@ class DatasetLoader:
                 n_skipped += 1
                 logger.warning(f"Skipping invalid record {idx}: {e}")
                 continue
+        log_nan_labels_as_unlabeled(nan_label_counts, self.oracle_field)
 
         if not canonical_records:
             raise ValueError(
                 f"No valid samples could be created from data: all "
-                f"{len(data)} records were skipped due to validation errors. "
+                f"{len(data) + self._n_source_dropped} records were skipped due to validation errors. "
                 f"See the warnings above for per-record reasons."
             )
 
@@ -239,7 +327,7 @@ class DatasetLoader:
         if not samples:
             raise ValueError(
                 f"No valid samples could be created from data: all "
-                f"{len(data)} records were skipped due to validation errors. "
+                f"{len(data) + self._n_source_dropped} records were skipped due to validation errors. "
                 f"See the warnings above for per-record reasons."
             )
 
