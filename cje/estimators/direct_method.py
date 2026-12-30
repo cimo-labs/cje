@@ -50,6 +50,7 @@ from ..diagnostics.robust_inference import (
     labelled_cluster_df,
     labelled_cluster_variance,
     oracle_jackknife_variance,
+    rare_outcome_note,
     residual_predictions_for_evaluation,
     validate_calibration_provenance,
 )
@@ -380,10 +381,14 @@ class CalibratedDirectEstimator:
         routes = self._point_routes()
         return routes[index] if index < len(routes) else None
 
-    def _level_gate_scope(self, policy: str) -> Tuple[bool, Optional[str]]:
-        """Whether calibration-map gates apply to this policy's reported level."""
+    def _level_gate_scope(
+        self, policy: str, finding: str
+    ) -> Tuple[bool, Optional[str]]:
+        """Whether a calibration-map finding applies to this policy's level."""
         checks: Dict[str, Dict[str, Any]] = getattr(self, "_correction_checks", {})
-        return level_gate_scope(self._route_for_policy(policy), checks.get(policy))
+        return level_gate_scope(
+            self._route_for_policy(policy), checks.get(policy), finding
+        )
 
     def _all_policies_have_complete_oracle_coverage(self) -> bool:
         return bool(self.target_policies) and all(
@@ -829,9 +834,15 @@ class CalibratedDirectEstimator:
                 "Every labelled outcome is identical for policy/policies %s: the "
                 "residual correction and its standard error rest on no outcome "
                 "variation in the labels, so treat these intervals as provisional "
-                "and label more rows if the outcome is rare.",
+                "and label more rows if the outcome is rare. For a yes/no outcome "
+                "use cje.stratified_rate_ci.",
                 ", ".join(constant),
             )
+        for name, count in zip(
+            eval_table.policy_names, point.diagnostics["rare_outcome_counts"]
+        ):
+            if count is not None and name not in constant:
+                logger.warning("Policy '%s': %s.", name, rare_outcome_note(count))
         return point
 
     def _assemble_result(
@@ -1380,7 +1391,7 @@ class CalibratedDirectEstimator:
                 S_policy=pdata.judge_scores,
                 R_policy=pdata.calibrated_rewards,
                 warn_label=policy,
-                emit_warning=self._level_gate_scope(policy)[0],
+                emit_warning=self._level_gate_scope(policy, "REFUSE-LEVEL")[0],
             )
         except Exception as e:
             logger.debug(f"Could not compute boundary card for policy '{policy}': {e}")
@@ -1450,7 +1461,9 @@ class CalibratedDirectEstimator:
             if card is None:
                 continue
             card = dict(card)
-            applies_to_current_estimate, scope = self._level_gate_scope(policy)
+            applies_to_current_estimate, scope = self._level_gate_scope(
+                policy, str(card.get("status"))
+            )
             card["applies_to_current_estimate"] = applies_to_current_estimate
             if scope == "residual_corrected":
                 card["gate_exemption"] = scope

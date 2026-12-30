@@ -931,16 +931,19 @@ class EstimationResult(BaseModel):
         )
 
     def _correction_check_lines(self) -> List[str]:
-        """The line per policy whose labels contradict the declared design."""
+        """The summary line per policy in ``_design_contradictions``."""
+        return [
+            f"  {policy}: {line}."
+            for policy, line in self._design_contradictions().items()
+        ]
+
+    def _design_contradictions(self) -> Dict[str, str]:
+        """Per policy, how its labels contradict the declared design."""
         from ..diagnostics.gates import correction_check_line
 
         checks = self.metadata.get("correction_checks") or {}
-        lines = []
-        for policy in self.target_policies:
-            line = correction_check_line(checks.get(policy))
-            if line is not None:
-                lines.append(f"  {policy}: {line}.")
-        return lines
+        lines = {p: correction_check_line(checks.get(p)) for p in self.target_policies}
+        return {policy: line for policy, line in lines.items() if line is not None}
 
     def _transport_limitation(self, policy: str) -> Optional[str]:
         """The transport caveat printed next to ``policy``, or None."""
@@ -1015,13 +1018,15 @@ class EstimationResult(BaseModel):
 
         Ready only when the verdict beats every other usable policy in the
         paired comparison (each 95% CI wholly above 0), no policy in that set
-        relies on an unverified calibration transfer or failed the gates, the
-        verdict was not reached by demoting a flagged leader, and each
+        relies on an unverified calibration transfer, failed the gates or has
+        labels that contradict the declared design, the verdict was not reached by demoting a flagged leader, and each
         difference clears the margins of any transport audit it relies on.
         Requiring every comparison to succeed is an intersection-union test,
         so no multiplicity adjustment is needed for the "beats every other
         policy" claim.
         """
+        from ..diagnostics.gates import correction_remedy
+
         if verdict.all_flagged:
             return False, "Not decision-ready: no policy passed the reliability gates."
         if verdict.flagged:
@@ -1032,7 +1037,13 @@ class EstimationResult(BaseModel):
             leader = verdict.runner_up
             reasons = "; ".join(verdict.runner_up_reasons or []) or "gates"
             fix = f"Resolve {leader}'s gate before ranking them."
-            if self._transport_status(
+            check = (self.metadata.get("correction_checks") or {}).get(leader)
+            if check is not None:
+                fix = (
+                    f"{leader}'s estimate is corrected by its own labels, but those "
+                    f"do not lift the gate yet: {correction_remedy(check)}."
+                )
+            elif self._transport_status(
                 leader
             ) == "FAIL" and not self._relies_on_transport(leader):
                 fix = (
@@ -1062,6 +1073,13 @@ class EstimationResult(BaseModel):
             and policy != verdict.name
         ]
         unverified = set(self._transport_unverified())
+        contradictions = self._design_contradictions()
+        for policy in [verdict.name, *others]:
+            if policy in contradictions:
+                return False, (
+                    f"Not decision-ready: check the labels of {policy} first: "
+                    f"{contradictions[policy]}."
+                )
         if not others:
             if verdict.name in unverified:
                 return False, (
@@ -1175,7 +1193,9 @@ class EstimationResult(BaseModel):
         # excludes 0, and whether any such pair rests on verified estimates.
         separated_unverified: List[str] = []
         separated_within_margin = False
+        separated_contradicted = False
         separated_unconditionally = False
+        contradictions = self._design_contradictions()
         first_error: Optional[str] = None
         for i, j in pairs:
             label = f"{policies[i]} - {policies[j]}"
@@ -1202,6 +1222,8 @@ class EstimationResult(BaseModel):
                     )
                 elif within_margin:
                     separated_within_margin = True
+                elif {policies[i], policies[j]} & set(contradictions):
+                    separated_contradicted = True
                 else:
                     separated_unconditionally = True
             # A difference inherits a flagged input's unreliability,
@@ -1215,6 +1237,9 @@ class EstimationResult(BaseModel):
                 flag += f"  [{kind}: {', '.join(unverified)}]"
             if within_margin:
                 flag += f"  [within transport margin {margin:.3f}]"
+            suspect = [p for p in (policies[i], policies[j]) if p in contradictions]
+            if suspect:
+                flag += f"  [labels contradict design: {', '.join(suspect)}]"
             lines.append(
                 f"  {label}: {difference:+.3f}  "
                 f"{100 * (1 - alpha):.0f}% CI [{lower:+.3f}, {upper:+.3f}]  "
@@ -1258,7 +1283,7 @@ class EstimationResult(BaseModel):
                 "(not evidence that they are equal)"
             )
         elif (
-            separated_unverified or separated_within_margin
+            separated_unverified or separated_within_margin or separated_contradicted
         ) and not separated_unconditionally:
             reasons = []
             if separated_unverified:
@@ -1272,6 +1297,10 @@ class EstimationResult(BaseModel):
                 reasons.append(
                     "lies within the transport margin a PASS audit allows, so "
                     "calibration error could reverse it"
+                )
+            if separated_contradicted:
+                reasons.append(
+                    "involves a policy whose labels contradict the declared design"
                 )
             lines.append(
                 f"No decision-ready winner: {scope} that excludes 0 "
@@ -1346,6 +1375,12 @@ class EstimationResult(BaseModel):
                 for note in raw_gate.get("notes") or []:
                     lines.append(f"    note: {note}")
         lines.extend(self._correction_check_lines())
+        from ..diagnostics.robust_inference import rare_outcome_note
+
+        counts = self.metadata.get("point_estimator", {}).get("rare_outcome_counts")
+        for policy, count in zip(policies, counts or []):
+            if count is not None:
+                lines.append(f"  {policy}: {rare_outcome_note(count)}.")
         # Say what an unverified calibration transfer means before any ranking.
         for policy in unverified:
             lines.append(self._borrowed_calibration_line(policy))

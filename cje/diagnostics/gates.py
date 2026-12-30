@@ -94,64 +94,59 @@ def worst_status(*statuses: Optional[Status]) -> Status:
 # corrected estimate ("augmented") does not either, provided its labelled rows
 # really are the declared design's sample of the evaluation rows; then the
 # exemption swaps the hard gate for the corrected interval, so it needs enough
-# labels for that interval to be trusted. Evidence for the two constants:
+# labels for that interval to be trusted. Where the constants come from (all
+# simulations):
 #
-# * Floor (deep dive E1, ``cov_i``, design A: one labelled row per prompt at
-#   equal propensity): on the 0.9.0 analytic interval, weight-one coverage of
-#   a nominal 95% interval was 0.895-0.927 at 10 labelled prompts and
-#   0.932-0.942 at 20 (0.9.1 takes the interval's degrees of freedom from the
-#   labelled prompts, which never narrows it). The floor counts *effective*
-#   labelled prompts (Kish count over prompt clusters of the inverse-propensity
-#   weights), which equals the distinct-prompt count in E1's design and is
-#   smaller when a few prompts carry most of the labels or the weight.
+# * Floor: with one labelled row per prompt, a nominal 95% interval covered
+#   90-93% at 10 labelled prompts and 93-94% at 20. The floor counts effective
+#   prompts (Kish count of the inverse-propensity weights over prompts), which
+#   is smaller when a few prompts carry most of the labels or the weight.
 # * Known propensities also need a design effective sample size
-#   N^2 / sum(1 / p) of at least the floor. In ``kp_rare`` (400 rows, a 10%
-#   stratum at p=0.005, p=0.08 elsewhere) labelled prompts had median 29 but
-#   the design effective n was 12.8 and the interval covered 0.167 of the time.
-# * Balance threshold (design-check simulations): under random representative
-#   labels P(max |t| >= 3) was 0-0.5% in every cell (continuous, Likert and
-#   binary judges, including pass/fail scores with 3-10% failures; 1/2/4
-#   draws per prompt; rows, whole prompts or one draw per prompt sampled;
-#   20/30/60 labels; 1,000 seeds per cell). The realised cluster variance
-#   alone gave up to 55% for rare binary scores, because a draw with no
-#   labelled row on the rare value has almost no estimated variance; the
-#   design-variance floors remove that. Under correctly declared known
-#   propensities (constant or score-dependent; each row or each whole prompt
-#   sampled; 1/2/4 draws per prompt; 20/30/60 expected labelled prompts;
-#   2,000 seeds per cell) it was 0.1-2.0%, median 0.55%, highest at 20
-#   labelled prompts with 4 draws each; a row-level Poisson variance alone
-#   gave 7% at 2 and 27% at 4 draws when whole prompts were sampled (p=0.25,
-#   150 prompts, 400 seeds), and the cluster variance alone 1.7% instead of
-#   0.4% for rows sampled at p=0.08 (300 rows). Labels on the top, bottom,
-#   middle band or tails by score were caught in every run at 20+ labelled
-#   prompts under both designs. The check is a falsification test only: it
-#   cannot see selection unrelated to the judge score, and under
-#   representative labels a mild exp(0.5 z) score tilt is caught only
-#   6-12/18-31/55-75% of the time at 20/30/60 labelled rows (rows, or one draw
-#   of each 2- or 4-draw prompt, sampled). It is lowest in the second design,
-#   where the row-level floor costs up to 8 points; elsewhere the floors cost
-#   at most 2.5 points.
+#   N^2 / sum(1 / p) of at least the floor. With a 10% stratum labelled at
+#   p=0.005 and the rest at 0.08, a median of 29 prompts was labelled, the
+#   design effective n was 13 and the interval covered 17% of the time.
+# * Balance threshold: under labels drawn as declared, max |t| reached 3 in
+#   0-0.5% of runs (representative) and 0.1-2.0% (known propensities), across
+#   judge types, draws per prompt and label counts. Labels taken from the top,
+#   the bottom or a band of the scores were caught in every run at 20 or more
+#   labelled prompts; a mild tilt towards high scores in only 6-75%.
+# * Rows beyond the labelled scores: when raters skip the lowest-scored
+#   responses, the labelled rows can pass the balance check while the interval
+#   covers as little as 27% of the time. The correction then says nothing about
+#   the skipped rows, so a REFUSE-LEVEL or FAIL stays unless fewer than
+#   OUT_OF_RANGE_REFUSE_THRESHOLD of the policy's rows lie there.
 CORRECTION_EXEMPT_MIN_LABELLED_PROMPTS = 20
 CORRECTION_DESIGN_BALANCE_T = 3.0
 
 
 def level_gate_scope(
-    route: Optional[str], check: Optional[Mapping[str, Any]]
+    route: Optional[str], check: Optional[Mapping[str, Any]], finding: str
 ) -> Tuple[bool, Optional[str]]:
-    """Whether calibration-map gates apply to a policy's reported level.
+    """Whether a calibration-map finding applies to a policy's reported level.
 
-    Returns ``(applies, exemption)``. A complete-oracle mean
-    (``"direct_oracle"``) never depends on the map, as before. An
-    ``"augmented"`` (residual-corrected) level does not either when its
-    correction design check passed: ``(False, "residual_corrected")``. Every
-    other policy, including an augmented one whose check failed or was not
-    recorded, keeps the map's gates in full: ``(True, None)``.
+    ``finding`` is a boundary-card status or a transport status. Returns
+    ``(applies, exemption)``. A complete-oracle mean (``"direct_oracle"``) never
+    depends on the map, as before. An ``"augmented"`` (residual-corrected) level
+    does not either when its correction design check passed:
+    ``(False, "residual_corrected")``. A ``"REFUSE-LEVEL"`` or ``"FAIL"`` also
+    needs the policy's own labels to reach its scores: it stays when
+    ``OUT_OF_RANGE_REFUSE_THRESHOLD`` or more of the rows lie beyond every
+    labelled one, where the correction has seen nothing. Every other policy keeps
+    the map's gates in full: ``(True, None)``.
     """
     if route == "direct_oracle":
         return False, "direct_oracle"
-    if route == "augmented" and check is not None and check.get("passed") is True:
-        return False, "residual_corrected"
-    return True, None
+    if route != "augmented" or check is None or check.get("passed") is not True:
+        return True, None
+    if finding in ("REFUSE-LEVEL", "FAIL") and _beyond_labels(check):
+        return True, None
+    return False, "residual_corrected"
+
+
+def _beyond_labels(check: Mapping[str, Any]) -> bool:
+    """Whether too many rows score outside the policy's own labelled rows."""
+    outside = check.get("outside_label_range")
+    return outside is None or float(outside) >= OUT_OF_RANGE_REFUSE_THRESHOLD
 
 
 def correction_design_check(
@@ -183,13 +178,15 @@ def correction_design_check(
     rare score value that no labelled row happens to have (a pass/fail judge
     with few failures) from failing random labels.
 
-    It is a falsification check, not proof: it catches labels selected by
-    judge score, but not selection unrelated to the score, and it does not
-    balance calibrator covariates.
+    It is a falsification check, not proof: it can catch labels strongly
+    selected by judge score, but not a mild tilt or selection unrelated to the
+    score, and it does not balance calibrator covariates.
 
     Returns a JSON-safe dict with ``design``, ``labelled_prompts``,
-    ``effective_labelled_prompts``, ``design_effective_n`` and
-    ``unlabelled_certain_rows`` (both None unless known-propensity),
+    ``effective_labelled_prompts``, ``design_effective_n``,
+    ``expected_labelled_rows`` and ``unlabelled_certain_rows`` (None unless
+    known-propensity), ``outside_label_range`` (share of rows scored below or
+    above every labelled row; not part of ``passed``, see `level_gate_scope`),
     ``balance_t`` ({variable: t}; t is None when a deviation has no design
     variance, which fails balance), ``passed`` and ``failed`` (failure codes,
     in order).
@@ -250,6 +247,11 @@ def correction_design_check(
     # reweighting" is the usual slip), and the Horvitz-Thompson correction
     # then leaves the level close to the map's.
     certain_unlabelled = int(np.sum((inclusion >= 1.0) & ~mask)) if known else None
+
+    outside = 1.0
+    if n_labelled:
+        low, high = np.min(scores[mask]), np.max(scores[mask])
+        outside = float(np.mean((scores < low) | (scores > high)))
 
     spread_raw = np.abs(scores - np.median(scores))
     balance_variables: Dict[str, np.ndarray] = {}
@@ -329,7 +331,9 @@ def correction_design_check(
         "labelled_prompts": int(len(labelled_clusters)),
         "effective_labelled_prompts": float(effective),
         "design_effective_n": design_effective_n,
+        "expected_labelled_rows": float(np.sum(inclusion)) if known else None,
         "unlabelled_certain_rows": certain_unlabelled,
+        "outside_label_range": outside,
         "balance_t": balance_t,
         "passed": not failed,
         "failed": failed,
@@ -360,20 +364,49 @@ def _certain_text(check: Mapping[str, Any]) -> str:
     )
 
 
-def corrected_gate_note(
-    finding: str, check: Optional[Mapping[str, Any]], subject: str = "this policy"
-) -> str:
-    """Why a map finding does not gate a residual-corrected policy.
+def _rare_rows_dominate(check: Mapping[str, Any]) -> bool:
+    """Whether a low design effective n comes from uneven propensities.
 
-    ``subject`` is what is not gated: ``calibrated_mean_ci``, which has no
-    policies, passes ``"this estimate"``.
+    At equal propensities it is just the expected number of labels, and too few
+    labels is no contradiction. Uneven ones push it below that count.
     """
+    return "low_design_effective_n" in (check.get("failed") or []) and float(
+        check.get("design_effective_n") or 0.0
+    ) < 0.8 * float(check.get("expected_labelled_rows") or 0.0)
+
+
+def correction_remedy(check: Mapping[str, Any]) -> str:
+    """What would let a policy's own labels lift a calibration-map gate."""
+    failed = list(check.get("failed") or [])
+    if "unlabelled_rows_declared_certain" in failed:
+        return "declare the probability with which each row was sent for labelling"
+    if "labelled_rows_unbalanced" in failed:
+        return (
+            f"its labelled rows do not look like a {_design_words(check)} sample, "
+            "so label a fresh random sample"
+        )
+    if "labelled_outcomes_constant" in failed:
+        return "every labelled outcome is the same, so label more random rows"
+    if failed:
+        return (
+            f"label at least {CORRECTION_EXEMPT_MIN_LABELLED_PROMPTS} random "
+            "prompts, spread evenly"
+        )
+    return (
+        f"{float(check.get('outside_label_range') or 0.0):.0%} of its judge scores "
+        "lie beyond every labelled one, so label more random rows"
+    )
+
+
+def corrected_gate_note(finding: str, check: Optional[Mapping[str, Any]]) -> str:
+    """Why a map finding does not gate a residual-corrected policy."""
     effective = float((check or {}).get("effective_labelled_prompts", 0.0))
     return (
         f"{finding} describes the calibration map, not this estimate: the "
         f"estimate is residual-corrected with {effective:.0f} effective "
         f"labelled prompts ({_design_words(check)} design; labelled rows passed "
-        f"the design balance check), so it does not gate {subject}"
+        "the design balance check and reach its judge scores), so it does not gate "
+        "this policy"
     )
 
 
@@ -385,9 +418,10 @@ def correction_caution(
     Warns only on failures the reported interval does not already show:
     labelled rows that do not match the declared design
     (``labelled_rows_unbalanced``), a small known-propensity design effective
-    sample size (``low_design_effective_n``), and unlabelled rows declared at
-    propensity 1 (``unlabelled_rows_declared_certain``). Too few labelled
-    prompts shows in the interval, and constant labelled outcomes already warn.
+    sample size caused by rare, heavily weighted rows (``low_design_effective_n``),
+    and unlabelled rows declared at propensity 1
+    (``unlabelled_rows_declared_certain``). Few labelled prompts usually shows as a
+    wide interval, and constant labelled outcomes already warn.
 
     ``policy`` names the estimator's policy, whose calibration-map gates still
     apply. ``None`` gives the wording for ``calibrated_mean_ci``, which has a
@@ -417,7 +451,7 @@ def correction_caution(
             "difficulty can bias it in either direction."
         )
         sentences.append(text if not sentences else "Also, " + text)
-    if "low_design_effective_n" in failed:
+    if _rare_rows_dominate(check):
         text = (
             "the declared label propensities give a design effective sample "
             f"size of {float(check.get('design_effective_n') or 0.0):.1f} "
@@ -452,7 +486,7 @@ def correction_check_line(check: Optional[Mapping[str, Any]]) -> Optional[str]:
             f"its labelled rows do not look like a {_design_words(check)} sample "
             "of its rows"
         )
-    if check is not None and "low_design_effective_n" in failed:
+    if check is not None and _rare_rows_dominate(check):
         parts.append(
             "its declared label propensities give a design effective sample size "
             f"of {float(check.get('design_effective_n') or 0.0):.1f} "

@@ -27,7 +27,9 @@ from cje.diagnostics.gates import (
     CORRECTION_DESIGN_BALANCE_T,
     CORRECTION_EXEMPT_MIN_LABELLED_PROMPTS,
     correction_caution,
+    correction_check_line,
     correction_design_check,
+    correction_remedy,
     level_gate_scope,
 )
 from cje.interface.cli import best_policy_lines
@@ -410,7 +412,9 @@ def test_unrepresentative_labels_warn_and_are_never_good(
     }
     assert result.diagnostics is not None
     assert _status(result, "candidate") == Status.WARNING
-    assert result.best_policy().name == "candidate"
+    best = result.best_policy()
+    assert best.name == "candidate" and best.decision_ready is False
+    assert "check the labels of candidate first" in best.decision_note
     assert (
         sum(m.startswith(DESIGN_WARNING) for m in _messages(caplog, logging.WARNING))
         == 1
@@ -760,6 +764,89 @@ def test_known_propensity_low_design_n_keeps_gate(
     ]
     assert len(warnings_logged) == 1
     assert "design effective sample size of 12.8 (< 20)" in warnings_logged[0]
+
+
+@pytest.mark.parametrize("uneven", [False, True])
+def test_only_uneven_propensities_warn_about_a_small_design(uneven: bool) -> None:
+    """15 labels at equal rates are few, not contradictory: the interval is wide."""
+    scores = np.linspace(0, 1, 300)
+    mask = np.arange(300) % 20 == 10
+    propensities = np.full(300, 0.05)
+    if uneven:
+        propensities[::10] = 0.004
+    check = correction_design_check(
+        scores, mask, np.arange(300), "known_propensity", propensities
+    )
+    assert "low_design_effective_n" in check["failed"] and check["passed"] is False
+    assert (correction_caution("p", check) is not None) is uneven
+    assert (correction_check_line(check) is not None) is uneven
+
+
+def _two_policies(labels: int, tilt: float = 0.0) -> Dict[str, List[Dict[str, Any]]]:
+    """'new' beats 'old' by 0.12; ``tilt`` makes raters of 'new' favour high scores."""
+    rng = np.random.default_rng(1)
+    draws = {}
+    for policy, lift in (("old", 0.0), ("new", 0.12)):
+        scores = rng.beta(4, 3, 400)
+        weight = np.exp((tilt if policy == "new" else 0.0) * scores)
+        chosen = rng.choice(
+            400, labels if policy == "new" else 80, False, weight / weight.sum()
+        )
+        mask = np.isin(np.arange(400), chosen)
+        draws[policy] = _rows(
+            scores, mask, lambda s: np.clip(s + lift + rng.normal(0, 0.05), 0, 1)
+        )
+    return draws
+
+
+def test_a_winner_with_contradictory_labels_is_not_decision_ready() -> None:
+    result = analyze_dataset(fresh_draws_data=_two_policies(80, tilt=6.0))
+    assert result.metadata["correction_checks"]["new"]["failed"] == [
+        "labelled_rows_unbalanced"
+    ]
+    comparison = result.compare_policies("new", "old")
+    assert comparison["significant"]
+    best = result.best_policy()
+    assert (best.name, best.decision_ready) == ("new", False)
+    assert "check the labels of new first" in best.decision_note
+    text = result.summary()
+    assert "[labels contradict design: new]" in text
+    assert "whose labels contradict the declared design" in text
+
+    fair = analyze_dataset(fresh_draws_data=_two_policies(80))
+    assert fair.best_policy().decision_ready is True
+    assert "labels contradict" not in fair.summary()
+
+
+def test_the_decision_note_never_advises_dropping_a_failed_audit() -> None:
+    """Twelve labels cannot lift the FAIL, so more labels are the remedy."""
+    rng = np.random.default_rng(1)
+    probes = [
+        {**row, "oracle_label": float(np.clip(row["judge_score"] + 0.12, 0, 1))}
+        for row in _probes(rng, "new", lo=0.2, hi=0.8)
+    ]
+    result = analyze_dataset(
+        fresh_draws_data=_two_policies(12), transport=_transport({"new": probes})
+    )
+    assert _gate(result, "new")["flagged"] is True
+    note = result.best_policy().decision_note
+    assert "label at least 20 random prompts" in note
+    assert "re-run without" not in note
+
+
+@pytest.mark.parametrize(
+    "failed, expected",
+    [
+        (["unlabelled_rows_declared_certain"], "declare the probability"),
+        (["labelled_rows_unbalanced"], "label a fresh random sample"),
+        (["labelled_outcomes_constant"], "label more random rows"),
+        (["low_design_effective_n"], "label at least 20 random prompts"),
+        ([], "8% of its judge scores lie beyond every labelled one"),
+    ],
+)
+def test_each_reason_has_its_own_remedy(failed: List[str], expected: str) -> None:
+    check = {"design": "representative", "failed": failed, "outside_label_range": 0.08}
+    assert expected in correction_remedy(check)
 
 
 def test_known_propensity_misdeclared_is_caught(tmp_path: Path) -> None:
@@ -1156,17 +1243,21 @@ def test_design_check_without_design_variance_fails_balance() -> None:
     assert "label_count t undefined (no design variance)" in caution
 
 
-def test_level_gate_scope() -> None:
-    passed = {"passed": True, "failed": []}
-    failed = {"passed": False, "failed": ["labelled_rows_unbalanced"]}
-    assert level_gate_scope("direct_oracle", None) == (False, "direct_oracle")
-    assert level_gate_scope("augmented", passed) == (False, "residual_corrected")
-    assert level_gate_scope("augmented", failed) == (True, None)
-    assert level_gate_scope("augmented", None) == (True, None)
-    assert level_gate_scope("plug_in", passed) == (True, None)
-    assert level_gate_scope("plug_in_targeted_unknown", passed) == (True, None)
-    assert level_gate_scope("no_data", None) == (True, None)
-    assert level_gate_scope(None, passed) == (True, None)
+@pytest.mark.parametrize("finding", ["CAUTION", "REFUSE-LEVEL", "FAIL"])
+def test_level_gate_scope(finding: str) -> None:
+    passed = {"passed": True, "failed": [], "outside_label_range": 0.049}
+    failed = {**passed, "passed": False, "failed": ["labelled_rows_unbalanced"]}
+    applies, corrected = (True, None), (False, "residual_corrected")
+    assert level_gate_scope("direct_oracle", None, finding) == (False, "direct_oracle")
+    assert level_gate_scope("augmented", passed, finding) == corrected
+    assert level_gate_scope("augmented", failed, finding) == applies
+    assert level_gate_scope("augmented", None, finding) == applies
+    for route in ("plug_in", "plug_in_targeted_unknown", "no_data", None):
+        assert level_gate_scope(route, passed, finding) == applies
+    # Labels that do not reach the policy's scores lift only the mild finding.
+    short = {**passed, "outside_label_range": 0.05}
+    expected = corrected if finding == "CAUTION" else applies
+    assert level_gate_scope("augmented", short, finding) == expected
 
 
 # ---------------------------------------------------------------------------
@@ -1181,8 +1272,12 @@ def _badge_data(labels_on: str) -> Dict[str, List[Dict[str, Any]]]:
     s_a = rng.uniform(0, 1, n)
     s_b = rng.uniform(0, 1, n)
     if labels_on == "even":
-        # Evenly spaced score ranks 10..289: >= 5% of rows fall outside the
-        # labelled (calibration) range, and the labels are balanced.
+        # Evenly spaced score ranks: balanced labels that reach every score.
+        order = np.argsort(s_a)
+        mask = np.zeros(n, dtype=bool)
+        mask[order[np.round(np.linspace(2, 297, 30)).astype(int)]] = True
+    elif labels_on == "short":
+        # Balanced too, but over 5% of rows score beyond every labelled one.
         order = np.argsort(s_a)
         mask = np.zeros(n, dtype=bool)
         mask[order[np.round(np.linspace(10, 289, 30)).astype(int)]] = True
@@ -1198,12 +1293,13 @@ def _badge_data(labels_on: str) -> Dict[str, List[Dict[str, Any]]]:
 
 
 def test_refuse_level_badge_exempt_for_corrected_policy(
-    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    # The map was fitted elsewhere, on scores 0.2 to 0.6; the policy's own labels
+    # reach all of its scores.
     with caplog.at_level(logging.INFO):
         result = analyze_dataset(
-            fresh_draws_data=_badge_data("even"),
-            estimator_config={"inference_method": "cluster_robust"},
+            fresh_draws_data=_badge_data("even"), **_external(_anchor(tmp_path))
         )
     diagnostics = result.diagnostics
     assert diagnostics is not None and diagnostics.boundary_cards is not None
@@ -1251,6 +1347,45 @@ def test_refuse_level_badge_exempt_for_corrected_policy(
     assert _status(result, "uncorrected") == Status.CRITICAL
     assert diagnostics.refuse_level_policies == ["uncorrected"]
     assert any("REFUSE-LEVEL for policy 'uncorrected'" in m for m in warnings_logged)
+
+
+def test_refuse_level_stays_when_own_labels_do_not_reach_the_scores() -> None:
+    result = analyze_dataset(
+        fresh_draws_data=_badge_data("short"),
+        estimator_config={"inference_method": "cluster_robust"},
+    )
+    check = result.metadata["correction_checks"]["corrected"]
+    assert check["passed"] is True and check["outside_label_range"] >= 0.05
+    assert _status(result, "corrected") == Status.CRITICAL
+    assert _gate(result, "corrected")["flagged"] is True
+    best = result.best_policy()
+    assert best.decision_ready is False
+
+
+def test_raters_who_skip_the_worst_responses_never_give_a_good_status() -> None:
+    """8% of responses are junk with the lowest scores, and nobody rated them."""
+    good = 0
+    for seed in range(20):
+        rng = np.random.default_rng(seed)
+        junk = rng.uniform(size=500) < 0.08
+        scores = np.where(
+            junk, rng.uniform(0, 0.12, 500), np.clip(rng.beta(6, 3, 500), 0.15, 1)
+        )
+        truth = np.where(junk, 0.05, 0.45 + 0.4 * scores)
+        labels = np.clip(truth + rng.normal(0, 0.12, 500), 0, 1)
+        mask = np.zeros(500, dtype=bool)
+        mask[rng.choice(np.flatnonzero(~junk), 50, replace=False)] = True
+        rows: List[Dict[str, Any]] = [
+            {
+                "prompt_id": f"q{i}",
+                "judge_score": float(scores[i]),
+                "oracle_label": float(labels[i]) if mask[i] else None,
+            }
+            for i in range(500)
+        ]
+        result = analyze_dataset(fresh_draws_data={"a": rows})
+        good += _status(result, "a") == Status.GOOD
+    assert good == 0
 
 
 def test_refuse_level_with_unbalanced_labels_keeps_warning(
@@ -1339,7 +1474,7 @@ def test_refuse_level_listing_skips_only_exempt_cards(tmp_path: Path) -> None:
     }
 
 
-def test_badge_and_transport_notes_on_one_gate() -> None:
+def test_badge_and_transport_notes_on_one_gate(tmp_path: Path) -> None:
     """An exempt policy with a REFUSE-LEVEL badge and a transport FAIL keeps
     both notes, badge first, and summary() prints both."""
     rng = np.random.default_rng(5)
@@ -1348,7 +1483,7 @@ def test_badge_and_transport_notes_on_one_gate() -> None:
         transport=_transport(
             {"corrected": _probes(rng, "corrected", shift=0.2, lo=0.1, hi=0.9)}
         ),
-        estimator_config={"inference_method": "cluster_robust"},
+        **_external(_anchor(tmp_path)),
     )
     assert result.diagnostics is not None
     assert result.diagnostics.boundary_cards is not None
@@ -1372,7 +1507,7 @@ def test_design_check_error_keeps_091_gates(monkeypatch: pytest.MonkeyPatch) -> 
     """A design check that raises leaves the estimate and 0.9.1 gating intact."""
     config = {"inference_method": "cluster_robust"}
     reference = analyze_dataset(
-        fresh_draws_data=_badge_data("even"), estimator_config=config
+        fresh_draws_data=_badge_data("short"), estimator_config=config
     )
     assert "corrected" in reference.metadata["correction_checks"]
 
@@ -1381,7 +1516,7 @@ def test_design_check_error_keeps_091_gates(monkeypatch: pytest.MonkeyPatch) -> 
 
     monkeypatch.setattr("cje.estimators.direct_method.correction_design_check", broken)
     result = analyze_dataset(
-        fresh_draws_data=_badge_data("even"), estimator_config=config
+        fresh_draws_data=_badge_data("short"), estimator_config=config
     )
 
     assert "correction_checks" not in result.metadata
@@ -1427,14 +1562,14 @@ def _array_case(case: str) -> Dict[str, Any]:
 
 
 @pytest.mark.parametrize(
-    "case, applies",
-    [("random_30", False), ("top_30", True), ("few_12", True), ("constant_30", True)],
+    "case, passed",
+    [("random_30", True), ("top_30", False), ("few_12", False), ("constant_30", False)],
 )
 def test_calibrated_mean_ci_badge_scope(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     case: str,
-    applies: bool,
+    passed: bool,
 ) -> None:
     data = _array_case(case)
     with caplog.at_level(logging.INFO):
@@ -1442,8 +1577,11 @@ def test_calibrated_mean_ci_badge_scope(
 
     card = result.diagnostics["boundary_card"]
     check = result.diagnostics["correction_check"]
-    assert card["applies_to_current_estimate"] is applies
-    assert check["passed"] is (not applies)
+    # The map and the correction share their labels, so REFUSE-LEVEL always stays.
+    assert card["status"] == "REFUSE-LEVEL" and card["out_of_range"] >= 0.05
+    assert card["applies_to_current_estimate"] is True
+    assert "gate_exemption" not in card
+    assert check["passed"] is passed
     warnings_logged = _messages(caplog, logging.WARNING)
     refuse_warned = any("REFUSE-LEVEL" in m for m in warnings_logged)
     design_warnings = [
@@ -1452,18 +1590,9 @@ def test_calibrated_mean_ci_badge_scope(
     # The array API has no policies and no reliability gates.
     assert not any(m.startswith(DESIGN_WARNING) for m in warnings_logged)
     if case == "random_30":
-        assert card["status"] == "REFUSE-LEVEL" and card["out_of_range"] >= 0.05
-        assert card["gate_exemption"] == "residual_corrected"
-        assert not refuse_warned and not design_warnings
-        notes = [
-            m
-            for m in _messages(caplog, logging.INFO)
-            if m.startswith("boundary REFUSE-LEVEL")
-        ]
-        assert len(notes) == 1 and notes[0].endswith("does not gate this estimate")
+        assert check["outside_label_range"] == pytest.approx(card["out_of_range"])
+        assert refuse_warned and not design_warnings
     elif case == "top_30":
-        assert card["status"] == "REFUSE-LEVEL"
-        assert "gate_exemption" not in card
         assert refuse_warned and len(design_warnings) == 1
         assert "labelled_rows_unbalanced" in check["failed"]
         assert design_warnings[0].startswith(
@@ -1476,26 +1605,21 @@ def test_calibrated_mean_ci_badge_scope(
         assert "policy" not in design_warnings[0]
         assert "Calibration-map gates" not in design_warnings[0]
     elif case == "few_12":
-        assert "gate_exemption" not in card
         assert check["failed"] == ["too_few_effective_labelled_prompts"]
         assert not design_warnings
     else:
         # Labels with no outcome variation cannot scope the badge away.
         assert check["failed"] == ["labelled_outcomes_constant"]
-        assert card["applies_to_current_estimate"] is True
-        assert "gate_exemption" not in card
         assert not design_warnings
 
     # The check never moves the numbers: forcing the opposite verdict leaves
     # the estimate and interval intact.
-    flipped = dict(check, passed=applies, failed=[] if applies else ["forced"])
+    flipped = dict(check, passed=True, failed=[], outside_label_range=0.0)
     monkeypatch.setattr(
         "cje.array_api.correction_design_check", lambda *a, **k: flipped
     )
     forced = calibrated_mean_ci(data["scores"], data["labels"], data["mask"])
-    assert forced.diagnostics["boundary_card"]["applies_to_current_estimate"] is (
-        not applies
-    )
+    assert forced.diagnostics["boundary_card"]["applies_to_current_estimate"] is False
     assert forced.estimate == result.estimate
     assert forced.ci == result.ci
     assert forced.se == result.se
@@ -1576,6 +1700,9 @@ def test_probe_reused_for_calibrator_fit_still_raises(tmp_path: Path) -> None:
         )
 
 
+_PASSED = {"passed": True, "failed": [], "effective_labelled_prompts": 40.0}
+
+
 class _IdentityCalibrator:
     covariate_names: List[str] = []
 
@@ -1588,9 +1715,10 @@ class _IdentityCalibrator:
     [
         (None, False),
         ({"passed": False, "failed": ["labelled_rows_unbalanced"]}, False),
-        ({"passed": True, "failed": [], "effective_labelled_prompts": 40.0}, True),
+        ({**_PASSED, "outside_label_range": 0.08}, False),
+        ({**_PASSED, "outside_label_range": 0.02}, True),
     ],
-    ids=["unchecked", "failed", "passed"],
+    ids=["unchecked", "failed", "labels_too_short", "passed"],
 )
 def test_private_attach_scopes_fail_by_correction_check(
     check: Optional[Dict[str, Any]], exempt: bool

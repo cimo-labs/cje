@@ -19,7 +19,8 @@ If your tool truncated the output, save it and read the rest in chunks.
 
 **Choose the analysis from the sampling design (0.10+).** Search the bundled reference for **Sampling designs**.
 
-- A fixed review budget for a binary judge: use `plan_binary_reviews`. Choose `slope` for the human pass-rate gap between judge strata, or `mean` for the overall rate. A declared SD or the default 0.5 suffices for planning.
+- A fixed review budget for a binary judge: use `plan_binary_reviews`. Choose `slope` for the human pass-rate gap between judge strata, or `mean` for the overall rate. SDs default to 0.5.
+- Rare yes/no outcome: `stratified_rate_ci`, from random reviews per flag.
 - A known finite assignment frame: `weighted_paired_audit` uses one bounded paired endpoint per independent cluster, fixed target masses, and known Bernoulli probabilities for traffic and review. Include unsampled clusters. The calibration label floor does not apply here. A human census identifies the frame mean exactly. Fixed quotas and selected-only logs do not meet the two-stage design.
 - For a historical calibration table, pass `calibration_data`. Known inclusion probabilities give inverse selection weights (1/p) for `calibration_weight_field` with `combine_oracle_sources=False`. For an eligible pair with unverified transport, `compare_policies(candidate, baseline, sensitivity_margin=margin)` reports signed drift in outcome units. Candidate overprediction relative to baseline gives a negative shift. The estimate plus `point_shift` equals the margin. The shift measures fragility only: never cite it as a winner or lean (hard rule 5).
 - Missing votes or judge timeouts: retain the assignment denominator and define the human endpoint. The reference has identification bounds and the rater guide.
@@ -54,7 +55,7 @@ Use the installed version's own skill. `cje skill --reference` gives searchable 
    Feedback users chose to give (star ratings, thumbs, CSAT, complaints, tickets) is
    self-selected, even though nobody picked it and even when the user calls it ground truth.
    Do not attach it, do not run `analyze_dataset` on it to show "face value" numbers, and do not
-   invent propensities for it. CJE cannot detect this and still reports `GOOD`. If no
+   invent propensities for it. CJE often misses this and reports `GOOD`. If no
    probability-sampled labels remain, the verdict is "Undecided: the only labels are
    self-selected (<source>)"; the fix is a fresh random sample of each policy's responses,
    rated by assigned raters blind to the policy, replacing those labels, not adding to them.
@@ -329,7 +330,7 @@ labels, one judge, blind raters>". A demotion is never a decision, and `signific
 `overall_status` GOOD and unflagged gates mean the estimator's diagnostics passed, not that
 labels were random, one judge scored every row, or a decision is supported; never write "ready
 for decision" or "no data-quality problem" from them. Boundary cards are OK / CAUTION /
-REFUSE-LEVEL: a scalar badge never shows that a ranking survives, and a REFUSE-LEVEL policy gets
+REFUSE-LEVEL: a scalar badge never shows that a ranking survives, and a policy gated REFUSE-LEVEL gets
 no absolute quality number. In a calibrated run with a flagged gate, still surface the highest
 point estimate with its limitation adjacent and never substitute another policy (hard rules 1
 and 5 still apply). After a transport `FAIL`, base no

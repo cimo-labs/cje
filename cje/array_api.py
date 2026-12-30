@@ -23,7 +23,6 @@ from scipy import stats
 from .calibration.flexible_calibrator import validate_oracle_labels
 from .calibration.judge import JudgeCalibrator
 from .diagnostics.gates import (
-    corrected_gate_note,
     correction_caution,
     correction_design_check,
     level_gate_scope,
@@ -44,6 +43,8 @@ from .diagnostics.robust_inference import (
     labelled_cluster_variance,
     make_calibrator_factory,
     oracle_jackknife_variance,
+    rare_outcome_count,
+    rare_outcome_note,
 )
 from .diagnostics.transport import TransportDiagnostics, audit_transportability
 
@@ -221,6 +222,9 @@ def _direct_oracle_mean_ci(
     """Estimate a fully observed oracle mean without fitting a calibrator."""
     n = len(labels)
     n_clusters = int(len(np.unique(cluster_codes)))
+    count = rare_outcome_count(labels, np.ones(n), cluster_codes)
+    if count is not None:
+        logger.warning("Rare outcome: %s.", rare_outcome_note(count))
     if inference == "auto":
         resolved = "bootstrap" if n_clusters < 20 else "cluster_robust"
         reason = (
@@ -347,12 +351,17 @@ def _correction_weight_summary(
     weights = point_diagnostics.get("correction_weights") or [float("nan")]
     reasons = point_diagnostics.get("correction_weight_reasons") or [None]
     routes = point_diagnostics.get("routes") or [None]
-    if any(point_diagnostics.get("labelled_outcomes_constant") or []):
+    constant = any(point_diagnostics.get("labelled_outcomes_constant") or [])
+    if constant:
         logger.warning(
             "Every labelled outcome is identical: the residual correction and its "
             "standard error rest on no outcome variation in the labels, so treat "
-            "the interval as provisional and label more rows if the outcome is rare."
+            "the interval as provisional and label more rows if the outcome is rare. "
+            "For a yes/no outcome use cje.stratified_rate_ci."
         )
+    for count in point_diagnostics.get("rare_outcome_counts") or []:
+        if count is not None and not constant:
+            logger.warning("Rare outcome: %s.", rare_outcome_note(count))
     return {
         "rule": rule,
         "weight": float(weights[0]),
@@ -639,22 +648,16 @@ def calibrated_mean_ci(
     caution = correction_caution(None, check)
     if caution:
         logger.warning(caution)
-    applies, scope = level_gate_scope("augmented", check)
-    boundary = boundary_card_dict(calibrator, judge, rewards, emit_warning=applies)
+    # A REFUSE-LEVEL badge always applies here: the calibrator and the correction
+    # use the same labels, so neither has seen the rows it points at.
+    boundary = boundary_card_dict(calibrator, judge, rewards)
     if boundary is not None:
+        applies, scope = level_gate_scope(
+            "augmented", check, str(boundary.get("status"))
+        )
         boundary["applies_to_current_estimate"] = applies
         if scope == "residual_corrected":
             boundary["gate_exemption"] = scope
-            if boundary.get("status") == "REFUSE-LEVEL":
-                logger.info(
-                    corrected_gate_note(
-                        "boundary REFUSE-LEVEL "
-                        f"({boundary.get('out_of_range', 0.0):.1%} of judge "
-                        "scores outside the oracle calibration range)",
-                        check,
-                        subject="this estimate",
-                    )
-                )
         diagnostics["boundary_card"] = boundary
 
     labels_nan = np.where(mask, labels, np.nan)

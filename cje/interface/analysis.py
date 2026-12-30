@@ -1011,6 +1011,21 @@ def analyze_dataset(
             n_label_clusters=n_calibration_clusters,
         )
 
+    has_fresh_oracle_labels = any(
+        sample.oracle_label is not None for sample in all_fresh_draws
+    )
+    probe_oracle_input_scale = (
+        fresh_oracle_public_scale
+        if fresh_oracle_scale is not None or has_fresh_oracle_labels
+        else (
+            calibration_oracle_public_scale
+            if has_external_calibration
+            and oracle_sources_metadata is not None
+            and oracle_sources_metadata.get("calibration_data", {}).get("n_oracle", 0)
+            > 0
+            else fresh_oracle_public_scale
+        )
+    )
     _attach_transport_audits(
         results,
         config=transport,
@@ -1018,7 +1033,7 @@ def analyze_dataset(
         calibration_dataset=calibration_dataset_for_rewards,
         judge_field=judge_field,
         oracle_field=oracle_field,
-        oracle_input_scale=fresh_oracle_public_scale,
+        oracle_input_scale=probe_oracle_input_scale,
         output_scale=result_output_scale,
     )
 
@@ -1265,8 +1280,9 @@ def _attach_transport_audits(
 
     A FAIL gates a policy only when its level depends on the calibration map
     (``level_gate_scope``). For an augmented policy whose correction design
-    check passed (``metadata["correction_checks"]``), the audit is recorded
-    with ``gate_exemption`` and a FAIL leaves an unflagged gate with a note.
+    check passed (``metadata["correction_checks"]``) and whose labels reach its
+    scores, the audit is recorded with ``gate_exemption`` and a FAIL leaves an
+    unflagged gate with a note.
     """
     from ..data.ingest import canonicalize_record
     from ..diagnostics import Status
@@ -1463,7 +1479,7 @@ def _attach_transport_audits(
                 min_effective_clusters=config.min_effective_clusters,
             )
         applies, scope = level_gate_scope(
-            route_by_policy[policy], correction_checks.get(policy)
+            route_by_policy[policy], correction_checks.get(policy), diagnostic.status
         )
         audits[policy] = {
             **diagnostic.to_dict(),

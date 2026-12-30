@@ -88,7 +88,7 @@ Field groups:
 - **Identification**: `estimator_type` ("Direct"), `method` (`calibrated_direct` | `direct_oracle` | `naive_direct`, `_bootstrap` suffix when bootstrap inference ran), `policies`
 - **Sample counts**: `n_samples_total`, `n_samples_valid`, per-policy `n_samples_used`
 - **Results**: `estimates`, `standard_errors` (per-policy dicts)
-- **Status**: `status_per_policy` (`Status.WARNING` for a CAUTION coverage badge, `Status.CRITICAL` when the badge refuses level claims; the card→status ladder is canonical in `gates.py`)
+- **Status**: `status_per_policy` (`Status.WARNING` for a CAUTION coverage badge, `Status.CRITICAL` when the badge refuses level claims; the card→status ladder is canonical in `gates.py`; a card marked `applies_to_current_estimate: false` sets no status)
 - **Coverage badges**: `boundary_cards` — serialized per-policy `BoundaryCard` dicts, including the `oracle_s_range` they were graded against
 - **Calibration quality**: `calibration_rmse`, `calibration_coverage` (P(|pred − oracle| < 0.1)), `n_oracle_labels` (all None in naive/uncalibrated mode)
 
@@ -137,7 +137,7 @@ if diagnostics.boundary_cards:
 | `BOUNDARY_CARD_STATUS_TO_STATUS` | OK → GOOD, CAUTION / INCONCLUSIVE → WARNING, REFUSE-LEVEL → CRITICAL |
 | `TRANSPORT_STATUS_TO_STATUS` | PASS → GOOD, FAIL → CRITICAL, INCONCLUSIVE / NOT_GRADED → WARNING, NOT_CHECKED → GOOD (no probe supplied is informational, not a defect — the per-policy audit record still says NOT_CHECKED; `WARN` is legacy-only) |
 
-A CAUTION boundary card yields `Status.WARNING` for that policy; WARNING does not flag the policy or refuse level claims — only REFUSE-LEVEL (CRITICAL) does.
+A CAUTION boundary card yields `Status.WARNING` for that policy, unless its estimate is corrected by its own labels (`level_gate_scope`); WARNING does not flag the policy or refuse level claims — only REFUSE-LEVEL (CRITICAL) does.
 
 **Gate failures are loud but non-destructive**: estimates are still returned with warnings, CRITICAL statuses, and per-policy records in `result.metadata["reliability_gates"]` (`{"flagged", "refused", "refuse_level_claims", "reasons"}`). The `cje analyze` CLI keeps the highest point estimate visible and prints its `LIMITED` warning and diagnostics beside it.
 
