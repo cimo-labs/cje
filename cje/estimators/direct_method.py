@@ -42,6 +42,7 @@ from ..diagnostics.robust_inference import (
     labelled_cluster_df,
     labelled_cluster_variance,
     oracle_jackknife_variance,
+    rare_outcome_note,
     residual_predictions_for_evaluation,
     validate_calibration_provenance,
 )
@@ -816,9 +817,15 @@ class CalibratedDirectEstimator:
                 "Every labelled outcome is identical for policy/policies %s: the "
                 "residual correction and its standard error rest on no outcome "
                 "variation in the labels, so treat these intervals as provisional "
-                "and label more rows if the outcome is rare.",
+                "and label more rows if the outcome is rare. For a yes/no outcome "
+                "use cje.stratified_rate_ci.",
                 ", ".join(constant),
             )
+        for name, count in zip(
+            eval_table.policy_names, point.diagnostics["rare_outcome_counts"]
+        ):
+            if count is not None and name not in constant:
+                logger.warning("Policy '%s': %s.", name, rare_outcome_note(count))
         return point
 
     def _assemble_result(

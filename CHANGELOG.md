@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+### Added
+
+- `stratified_rate_ci` estimates how often a rare yes/no outcome happens from
+  reviews drawn at random within strata, such as flagged and unflagged
+  transcripts. Its interval stays wide when no positive was found.
+  `rate_difference_ci` compares two such rates. In simulations of a 2% rate
+  with a scanner that catches 60%, its 95% intervals covered the truth 97% of
+  the time, against 75% for `label_design="known_propensity"`.
+  [Guide](guides/rare-outcomes.md)
+- `analyze_dataset` and `calibrated_mean_ci` warn when a yes/no outcome was seen
+  in fewer than five of the labelled prompts that matter most to the interval,
+  and `summary()` says so. Before, 200 labels with no positive reported
+  "0.000, 95% CI [0.000, 0.000]" with no caveat in the summary. Estimates and
+  intervals are unchanged. The counts are in
+  `metadata["point_estimator"]["rare_outcome_counts"]`.
+
 ### Changed
 
 - The package links, PLAYBOOK, estimator README and demo notebook point to

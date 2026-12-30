@@ -38,6 +38,8 @@ from .diagnostics.robust_inference import (
     labelled_cluster_variance,
     make_calibrator_factory,
     oracle_jackknife_variance,
+    rare_outcome_count,
+    rare_outcome_note,
 )
 from .diagnostics.transport import TransportDiagnostics, audit_transportability
 
@@ -211,6 +213,9 @@ def _direct_oracle_mean_ci(
     """Estimate a fully observed oracle mean without fitting a calibrator."""
     n = len(labels)
     n_clusters = int(len(np.unique(cluster_codes)))
+    count = rare_outcome_count(labels, np.ones(n), cluster_codes)
+    if count is not None:
+        logger.warning("Rare outcome: %s.", rare_outcome_note(count))
     if inference == "auto":
         resolved = "bootstrap" if n_clusters < 20 else "cluster_robust"
         reason = (
@@ -337,12 +342,17 @@ def _correction_weight_summary(
     weights = point_diagnostics.get("correction_weights") or [float("nan")]
     reasons = point_diagnostics.get("correction_weight_reasons") or [None]
     routes = point_diagnostics.get("routes") or [None]
-    if any(point_diagnostics.get("labelled_outcomes_constant") or []):
+    constant = any(point_diagnostics.get("labelled_outcomes_constant") or [])
+    if constant:
         logger.warning(
             "Every labelled outcome is identical: the residual correction and its "
             "standard error rest on no outcome variation in the labels, so treat "
-            "the interval as provisional and label more rows if the outcome is rare."
+            "the interval as provisional and label more rows if the outcome is rare. "
+            "For a yes/no outcome use cje.stratified_rate_ci."
         )
+    for count in point_diagnostics.get("rare_outcome_counts") or []:
+        if count is not None and not constant:
+            logger.warning("Rare outcome: %s.", rare_outcome_note(count))
     return {
         "rule": rule,
         "weight": float(weights[0]),

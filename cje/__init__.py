@@ -57,6 +57,13 @@ from .array_api import CalibratedMeanResult, calibrated_mean_ci, transport_audit
 from .diagnostics.transport import TransportAuditConfig
 from .weighted_audit import WeightedPairedAuditResult, weighted_paired_audit
 from .diagnostics.stratified_planning import BinaryReviewPlan, plan_binary_reviews
+from .rare_events import (
+    RateDifference,
+    RateStratum,
+    StratifiedRateResult,
+    rate_difference_ci,
+    stratified_rate_ci,
+)
 
 # Several judges against one oracle on the same labelled rows
 from .judge_comparison import (
@@ -96,6 +103,11 @@ __all__ = [
     "weighted_paired_audit",
     "BinaryReviewPlan",
     "plan_binary_reviews",
+    "stratified_rate_ci",
+    "StratifiedRateResult",
+    "RateStratum",
+    "rate_difference_ci",
+    "RateDifference",
     "AuditScenario",
     "AuditBudgetPlan",
     "PolicyAuditPlan",

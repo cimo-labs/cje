@@ -1015,6 +1015,43 @@ def resolve_correction_weight(
     )[0]
 
 
+def rare_outcome_count(
+    outcomes: np.ndarray, propensities: np.ndarray, cluster_ids: np.ndarray
+) -> Optional[Tuple[int, int]]:
+    """Clusters with the rarer outcome, and clusters checked, when too few.
+
+    The standard error comes from the variation among the labelled outcomes, so a
+    yes/no outcome seen fewer than ``TUNED_WEIGHT_MIN_MINORITY`` times can leave the
+    interval far too narrow. With unequal label rates the check uses the labelled
+    rows with the lowest rates that carry half of the inverse-probability weight:
+    a miss there moves the estimate most. Returns None when there are enough, or
+    when the outcome takes more than two values.
+    """
+    rounded = np.round(np.asarray(outcomes, dtype=float), 6)
+    if not len(rounded) or len(np.unique(rounded)) > 2:
+        return None
+    order = np.argsort(propensities, kind="stable")
+    carried = np.cumsum(1.0 / propensities[order])
+    cutoff = propensities[order][np.searchsorted(carried, carried[-1] / 2)]
+    checked = propensities <= cutoff
+    kinds, counts = np.unique(rounded[checked], return_counts=True)
+    clusters = cluster_ids[checked]
+    rarer = rounded[checked] != kinds[np.argmax(counts)]
+    n_rarer = len(np.unique(clusters[rarer]))
+    if n_rarer >= TUNED_WEIGHT_MIN_MINORITY:
+        return None
+    return n_rarer, len(np.unique(clusters))
+
+
+def rare_outcome_note(count: Tuple[int, int]) -> str:
+    """What a too-small `rare_outcome_count` means, and what to use instead."""
+    return (
+        f"the interval rests on {count[0]} labelled prompts with the rarer "
+        f"outcome (of {count[1]} checked) and can be far too narrow; for a yes/no "
+        "outcome use cje.stratified_rate_ci"
+    )
+
+
 def compute_direct_point_estimate(
     calibrated_full: np.ndarray,
     eval_table: DirectEvalTable,
@@ -1085,6 +1122,9 @@ def compute_direct_point_estimate(
         "labelled_rows": [],
         "labelled_clusters": [],
         "labelled_outcomes_constant": [],
+        # Per policy: (rarer-outcome clusters, clusters checked) when too few of
+        # them support the standard error; None otherwise.
+        "rare_outcome_counts": [],
     }
     if correction_weight not in ("one", "tuned"):
         raise ValueError(
@@ -1106,6 +1146,7 @@ def compute_direct_point_estimate(
             diagnostics["labelled_rows"].append(0)
             diagnostics["labelled_clusters"].append(0)
             diagnostics["labelled_outcomes_constant"].append(False)
+            diagnostics["rare_outcome_counts"].append(None)
             continue
         policy_weights = weights[rows]
         observed = eval_table.oracle_mask[rows]
@@ -1211,6 +1252,20 @@ def compute_direct_point_estimate(
         diagnostics["labelled_rows"].append(n_labelled_rows)
         diagnostics["labelled_clusters"].append(n_labelled_clusters)
         diagnostics["labelled_outcomes_constant"].append(labelled_constant)
+        uses_own_labels = route in ("direct_oracle", "augmented")
+        diagnostics["rare_outcome_counts"].append(
+            rare_outcome_count(
+                eval_table.oracle_labels[rows][observed],
+                (
+                    label_propensities[rows][observed]
+                    if label_design.kind == "known_propensity"
+                    else np.ones(n_labelled_rows)
+                ),
+                labelled_cluster_ids,
+            )
+            if uses_own_labels
+            else None
+        )
 
     return DirectPointEstimate(estimates, pseudo_outcomes, diagnostics)
 

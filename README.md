@@ -68,6 +68,8 @@ A separate historical calibration table can be passed directly as `calibration_d
 
 If the archive included 80% of positives and 20% of negatives by design, give each selected positive a fit weight of 1.25 and each selected negative a fit weight of 5. Pass the numeric field name as `calibration_weight_field` with `combine_oracle_sources=False`. The result reports how concentrated the weights are across labeled rows and prompts. If both current policies lack labels, their fitted difference assumes the archive calibration transfers. For a prespecified $5 margin on a dollar scale, `results.compare_policies("candidate", "baseline", sensitivity_margin=5.0)` reports the differential calibration error needed to bring the point or conditional interval to $5 when the gates permit. A launch decision still needs evidence of transport. [Historical fit weights](https://github.com/cimo-labs/cje/blob/main/cje/interface/README.md#dedicated-calibration-data)
 
+For a rare yes/no failure, use `stratified_rate_ci` on random reviews of flagged and unflagged rows: the calibrated intervals are too narrow when few failures are found. [Rare outcomes](https://github.com/cimo-labs/cje/blob/main/guides/rare-outcomes.md)
+
 If the judge almost always passes, use `plan_binary_reviews` to plan how many judge failures and passes to review for a calibration slope or an overall mean. For a known finite frame with independent traffic and human-review draws, `weighted_paired_audit` estimates a paired outcome under both sampling stages. [Review allocation](https://github.com/cimo-labs/cje/blob/main/guides/evaluation-planning.md#plan-reviews-of-a-binary-judge) · [Weighted paired audits](https://github.com/cimo-labs/cje/blob/main/guides/weighted-paired-audit.md)
 
 ## What it estimates
