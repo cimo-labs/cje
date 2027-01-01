@@ -387,7 +387,8 @@ fallback), never by this parameter; its only observable effect is which name lan
 - `.metadata["transport_audits"]` → per-policy PASS / FAIL / INCONCLUSIVE / NOT_GRADED / NOT_CHECKED records when using `TransportAuditConfig`; FAIL adds a hard result gate only when the current estimate depends on that calibrator: plug-in routes, or an augmented route whose `metadata["correction_checks"][policy]` did not pass or whose own labels miss 5% or more of its judge scores (`outside_label_range`). Complete-oracle policies and other corrected ones are exempt. An exempt augmented record carries `applies_to_current_estimate: false` and `gate_exemption: "residual_corrected"`, and its gate `exemption` and a note
 - `.summary()` → compact text report (per-policy estimate + 95% CI + gate flags, best-policy line).
   From 0.9.2, with two or more policies, it adds each pair as `a - b: +0.038  95% CI [-0.027,
-  +0.102]  p=0.22` (unadjusted; a BH note with three or more policies), "No reliable winner:
+  +0.102]  p=0.22` (unadjusted; with three or more policies also `p_adj`, the BH
+  `p_adjusted` over all pairs), "No reliable winner:
   every paired CI includes 0" when true, labels the best-policy line "(point estimate, not a
   test)", and prints one named line per transport-unverified policy (status at least WARNING),
   marking it `[borrowed calibration]` (no own labels) or `[uncorrected calibration]` (a plug-in

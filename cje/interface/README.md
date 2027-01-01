@@ -220,14 +220,19 @@ unhelpful: no labels of its own; its estimate and every difference involving it 
 Best by point estimate: parallel_universe_prompt (point estimate, not a test)
 Limitations: borrowed calibration (residual transport NOT_CHECKED)
 
-Paired differences (p unadjusted):
-  base - clone: -0.010  95% CI [-0.034, +0.015]  p=0.42  [borrowed calibration: clone]
-  base - parallel_universe_prompt: -0.010  95% CI [-0.033, +0.013]  p=0.37  [borrowed calibration: parallel_universe_prompt]
-  base - unhelpful: +0.242  95% CI [-0.415, +0.900]  p=0.36  [borrowed calibration: unhelpful]
-  clone - parallel_universe_prompt: -0.000  95% CI [-0.009, +0.009]  p=0.92  [borrowed calibration: clone, parallel_universe_prompt]
-  clone - unhelpful: +0.252  95% CI [-0.407, +0.911]  p=0.35  [borrowed calibration: clone, unhelpful]
-  parallel_universe_prompt - unhelpful: +0.253  95% CI [-0.412, +0.917]  p=0.35  [borrowed calibration: parallel_universe_prompt, unhelpful]
-  With 3+ policies, read Benjamini-Hochberg p_adjusted from compare_all_policies(adjust="bh").
+Paired differences (p unadjusted; p_adj Benjamini-Hochberg over 6 pairs):
+  base - clone: -0.010  95% CI [-0.034, +0.015]  p=0.42  p_adj=0.50  [borrowed calibration: clone]
+    A net calibration shift of +0.00978 label units would bring the point difference to zero. The conditional interval already includes zero.
+  base - parallel_universe_prompt: -0.010  95% CI [-0.033, +0.013]  p=0.37  p_adj=0.50  [borrowed calibration: parallel_universe_prompt]
+    A net calibration shift of +0.0102 label units would bring the point difference to zero. The conditional interval already includes zero.
+  base - unhelpful: +0.242  95% CI [-0.415, +0.900]  p=0.36  p_adj=0.50  [borrowed calibration: unhelpful]
+    A net calibration shift of -0.242 label units would bring the point difference to zero. The conditional interval already includes zero.
+  clone - parallel_universe_prompt: -0.000  95% CI [-0.009, +0.009]  p=0.92  p_adj=0.92  [borrowed calibration: clone, parallel_universe_prompt]
+    A net calibration shift of +0.000415 label units would bring the point difference to zero. The conditional interval already includes zero.
+  clone - unhelpful: +0.252  95% CI [-0.407, +0.911]  p=0.35  p_adj=0.50  [borrowed calibration: clone, unhelpful]
+    A net calibration shift of -0.252 label units would bring the point difference to zero. The conditional interval already includes zero.
+  parallel_universe_prompt - unhelpful: +0.253  95% CI [-0.412, +0.917]  p=0.35  p_adj=0.50  [borrowed calibration: parallel_universe_prompt, unhelpful]
+    A net calibration shift of -0.253 label units would bring the point difference to zero. The conditional interval already includes zero.
 No reliable winner: every paired CI includes 0 (not evidence that they are equal)
 ```
 
@@ -310,7 +315,7 @@ Provide `fresh_draws_dir` **or** `fresh_draws_data`.
 - `.estimates` / `.standard_errors`: numpy arrays (order = `metadata["target_policies"]`)
 - `.ci()` / `.confidence_interval()`: t-based calibration-aware jackknife CIs by default on supported calibrated routes; complete-oracle routes need no calibration jackknife, and bootstrap inference uses percentile intervals (`.ci_info` records which)
 - `.compare_policies(a, b)`: paired policy comparison; `a`, `b` are policy names or integer indices into `target_policies` (sorted by name, not input order), and `difference` = a − b. The dict names the pair (`policy1`/`policy2`) and carries `gate_flagged`, `transport_unverified` and `conditional_on_transport` (True when a policy in the pair relies on an unverified calibration transfer, i.e. no labels of its own or a plug-in route that does not correct with them, and has no `PASS` transport audit: the CI and p-value then assume that calibration transfers; None for results that do not record label provenance, such as those saved before 0.9.2; `significant` still means only `p_value < alpha`). `.compare_all_policies(adjust=None)` returns every pair; `adjust="bh"` adds Benjamini-Hochberg `p_adjusted`/`significant_adjusted`
-- `.summary()`: compact text report: per-policy estimate + 95% CI + gate flags, the best-policy line (a point-estimate ranking, not a test), the paired differences with 95% CI and unadjusted p-value (with more than 10 pairs, only those with the best point estimate), "No reliable winner" or "No decision-ready winner" when that holds, and one line per policy whose calibration transfer is unverified
+- `.summary()`: compact text report: per-policy estimate + 95% CI + gate flags, the best-policy line (a point-estimate ranking, not a test), the paired differences with 95% CI and unadjusted p-value, plus the Benjamini-Hochberg `p_adj` with three or more policies (with more than 10 pairs, only those with the best point estimate are printed, but `p_adj` covers them all), "No reliable winner" or "No decision-ready winner" when that holds, and one line per policy whose calibration transfer is unverified
 - `.best_policy()`: `PolicyVerdict`; with the default `reliable_only=True` a gate-flagged argmax is demoted to the best gate-passing policy (the demoted argmax travels as `runner_up` with `runner_up_reasons`, plus a logged warning); `reliable_only=False` returns the raw argmax with `flagged` attached. `decision_ready` is True only when the verdict beats every other usable policy in the paired comparison (each CI above any PASS audit's `delta_max` the difference relies on), with no transport-unverified or gate-flagged policy in the comparison and no gate demotion, and `decision_note` says why; a demotion is never a decision
 - `.gates`: `Dict[str, GateResult]` — typed view of `metadata["reliability_gates"]`
 - `.diagnostics`: `DirectDiagnostics` (statuses, boundary cards, calibration quality, per-policy transport states)
