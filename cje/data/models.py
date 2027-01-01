@@ -55,6 +55,25 @@ def _format_p_value(p_value: float) -> str:
     return "p<0.05" if p_value < 0.05 else "p>0.05"
 
 
+def _bh_adjust(p_values: List[float]) -> List[float]:
+    """Benjamini-Hochberg step-up adjusted p-values, in input order.
+
+    p_adj_(k) = min_{l >= k} p_(l)*m/l, clipped at 1, over the m finite
+    p-values; a NaN p-value stays NaN.
+    """
+    order = sorted(
+        (k for k, p in enumerate(p_values) if np.isfinite(p)),
+        key=lambda k: p_values[k],
+    )
+    adjusted = [float("nan")] * len(p_values)
+    running = 1.0
+    for rank in range(len(order), 0, -1):
+        k = order[rank - 1]
+        running = min(running, p_values[k] * len(order) / rank)
+        adjusted[k] = float(running)
+    return adjusted
+
+
 def _validate_alpha(alpha: Any) -> float:
     """Return a finite significance level strictly between zero and one."""
     if isinstance(alpha, bool) or not isinstance(
@@ -1235,7 +1254,11 @@ class EstimationResult(BaseModel):
     def _paired_summary_lines(
         self, alpha: float = 0.05, focus: Optional[str] = None
     ) -> List[str]:
-        """The summary()'s paired-difference block (unadjusted p-values).
+        """The summary()'s paired-difference block.
+
+        Each pair shows its unadjusted p-value and, with three or more
+        policies, ``p_adj``: Benjamini-Hochberg over every pair that could be
+        tested, printed or not, as in ``compare_all_policies(adjust="bh")``.
 
         With more than 10 pairs, only the pairs involving ``focus`` (the best
         policy by point estimate) are printed, with a pointer to
@@ -1247,19 +1270,31 @@ class EstimationResult(BaseModel):
         if n < 2 or len(policies) != n:
             return []
         pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
+        results: Dict[
+            Tuple[int, int], Tuple[Dict[str, Any], float, float, float, float]
+        ] = {}
+        errors: Dict[Tuple[int, int], str] = {}
+        for pair in pairs:
+            try:
+                results[pair] = self._paired_interval(*pair, alpha)
+            except (InferenceUnavailableError, ValueError) as exc:
+                errors[pair] = str(exc)
+        adjusted = dict(zip(results, _bh_adjust([r[4] for r in results.values()])))
         hidden = 0
         if len(pairs) > 10 and focus in policies:
             k = policies.index(focus)
             shown = [(i, j) for i, j in pairs if k in (i, j)]
             hidden = len(pairs) - len(shown)
             pairs = shown
-        lines = [
-            (
-                "Paired differences (p unadjusted):"
-                if not hidden
-                else f"Paired differences with {focus} (p unadjusted):"
+        tested = sum(np.isfinite(p) for p in adjusted.values())
+        p_note = "p unadjusted"
+        if n >= 3 and tested:
+            p_note += (
+                f"; p_adj Benjamini-Hochberg over {tested} "
+                f"pair{'s' if tested != 1 else ''}"
             )
-        ]
+        with_focus = f" with {focus}" if hidden else ""
+        lines = [f"Paired differences{with_focus} ({p_note}):"]
         every_ci_includes_zero = True
         # Policies relying on an unverified transfer in pairs whose CI
         # excludes 0, and whether any such pair rests on verified estimates.
@@ -1273,15 +1308,15 @@ class EstimationResult(BaseModel):
         first_error: Optional[str] = None
         for i, j in pairs:
             label = f"{policies[i]} - {policies[j]}"
-            try:
-                comparison, difference, lower, upper, p_value = self._paired_interval(
-                    i, j, alpha
-                )
-            except (InferenceUnavailableError, ValueError) as exc:
+            if (i, j) in errors:
                 every_ci_includes_zero = False
-                first_error = first_error or str(exc)
+                first_error = first_error or errors[i, j]
                 lines.append(f"  {label}: unavailable")
                 continue
+            comparison, difference, lower, upper, p_value = results[i, j]
+            p_text = _format_p_value(p_value)
+            if n >= 3:
+                p_text += f"  p_adj{_format_p_value(adjusted[i, j])[1:]}"
             unverified = [str(p) for p in comparison.get("transport_unverified") or []]
             margin = self._pair_transport_margin(policies[i], policies[j])
             within_margin = False
@@ -1322,7 +1357,7 @@ class EstimationResult(BaseModel):
             lines.append(
                 f"  {label}: {difference:+.3f}  "
                 f"{100 * (1 - alpha):.0f}% CI [{lower:+.3f}, {upper:+.3f}]  "
-                f"{_format_p_value(p_value)}{flag}"
+                f"{p_text}{flag}"
             )
             tipping = comparison.get("transport_tipping_point")
             if tipping is not None:
@@ -1349,11 +1384,6 @@ class EstimationResult(BaseModel):
         if hidden:
             lines.append(
                 f"  ({hidden} more pairs not shown: compare_all_policies() lists all)"
-            )
-        if n >= 3:
-            lines.append(
-                "  With 3+ policies, read Benjamini-Hochberg p_adjusted from "
-                'compare_all_policies(adjust="bh").'
             )
         scope = "every paired CI" if not hidden else f"every paired CI with {focus}"
         if every_ci_includes_zero:
@@ -1407,8 +1437,10 @@ class EstimationResult(BaseModel):
         assume the calibration transfers, and what would verify it; the
         best policy by point estimate (a ranking, not a test) with its
         limitations; with two or more policies, the paired differences
-        ``a - b`` with 95% CI and unadjusted p-value (every pair, or with
-        more than 10 pairs only those with the best point estimate), marked
+        ``a - b`` with 95% CI and unadjusted p-value, plus the
+        Benjamini-Hochberg ``p_adj`` with three or more policies (every pair,
+        or with more than 10 pairs only those with the best point estimate;
+        ``p_adj`` always covers them all), marked
         ``[gate-flagged: ...]``, ``[borrowed calibration: ...]``,
         ``[uncorrected calibration: ...]``, ``[unverified calibration: ...]``
         (a mix), ``[identical labels: ...]`` or ``[within transport margin m]`` (the CI excludes 0 only
@@ -2092,22 +2124,11 @@ class EstimationResult(BaseModel):
                 comparisons.append(self.compare_policies(i, j, alpha=alpha))
 
         if adjust == "bh":
-            # Benjamini-Hochberg step-up: p_adj_(k) = min_{l >= k} p_(l)*m/l,
-            # clipped at 1, over the finite p-values (NaN p-values — e.g.
-            # pairs with a NaN estimate — keep p_adjusted=NaN, not significant).
-            p_values = [float(c["p_value"]) for c in comparisons]
-            finite = [k for k, p in enumerate(p_values) if np.isfinite(p)]
-            m = len(finite)
-            order = sorted(finite, key=lambda k: p_values[k])
-            running = 1.0
-            adjusted: Dict[int, float] = {}
-            for pos in range(m - 1, -1, -1):
-                k = order[pos]
-                running = min(running, p_values[k] * m / (pos + 1))
-                adjusted[k] = min(1.0, running)
-            for k, comparison in enumerate(comparisons):
-                p_adj = adjusted.get(k, float("nan"))
-                comparison["p_adjusted"] = float(p_adj)
+            # NaN p-values (e.g. pairs with a NaN estimate) keep
+            # p_adjusted=NaN, not significant.
+            p_adjusted = _bh_adjust([float(c["p_value"]) for c in comparisons])
+            for comparison, p_adj in zip(comparisons, p_adjusted):
+                comparison["p_adjusted"] = p_adj
                 comparison["significant_adjusted"] = bool(
                     np.isfinite(p_adj) and p_adj < alpha
                 )

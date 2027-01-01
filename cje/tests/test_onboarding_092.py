@@ -24,7 +24,7 @@ import pytest
 
 import cje
 from cje import analyze_dataset
-from cje.data.models import EstimationResult
+from cje.data.models import EstimationResult, _format_p_value
 from cje.diagnostics import Status
 from cje.diagnostics.transport import TransportAuditConfig
 
@@ -391,7 +391,7 @@ class TestSummaryPairedBlock:
         assert any(line.startswith("  a - b: +0.200  95% CI [") for line in clear)
         assert any(line.endswith("p<0.001") for line in clear)
 
-    def test_three_policies_get_the_bh_note(self) -> None:
+    def test_three_policies_get_bh_adjusted_p_values(self) -> None:
         result = EstimationResult(
             estimates=np.array([0.5, 0.52, 0.55]),
             standard_errors=np.array([0.02, 0.02, 0.02]),
@@ -408,7 +408,32 @@ class TestSummaryPairedBlock:
             "a - c",
             "b - c",
         ]
-        assert any('compare_all_policies(adjust="bh")' in line for line in lines)
+        assert (
+            "Paired differences (p unadjusted; p_adj Benjamini-Hochberg over 3 pairs):"
+            in lines
+        )
+        # p = 0.480, 0.077, 0.289: p_adj = 0.480, 3 * 0.077, 3/2 * 0.289.
+        assert [line.split("]  ")[1] for line in pairs] == [
+            "p=0.48  p_adj=0.48",
+            "p=0.077  p_adj=0.23",
+            "p=0.29  p_adj=0.43",
+        ]
+        for line, pair in zip(pairs, result.compare_all_policies(adjust="bh")):
+            assert line.endswith(f"p_adj={pair['p_adjusted']:.2f}")
+
+    def test_untestable_pairs_are_left_out_of_the_adjustment(self) -> None:
+        result = EstimationResult(
+            estimates=np.array([0.5, np.nan, 0.55]),
+            standard_errors=np.array([0.02, 0.02, 0.02]),
+            n_samples_used={"a": 50, "b": 50, "c": 50},
+            method="calibrated_direct",
+            influence_functions=None,
+            diagnostics=None,
+            metadata={"target_policies": ["a", "b", "c"]},
+        )
+        text = result.summary()
+        assert "p_adj Benjamini-Hochberg over 1 pair)" in text
+        assert "p=0.077  p_adj=0.077" in text
 
     def test_gate_flagged_pairs_are_marked(self) -> None:
         # A small p-value on a flagged input is not a reliable difference.
@@ -1096,7 +1121,17 @@ def test_more_than_ten_pairs_scope_the_closing_line() -> None:
         own={n: (0 if n == "p0" else 50) for n in names},
     )
     lines = result.summary().splitlines()
-    assert "Paired differences with p0 (p unadjusted):" in lines
+    # Five pairs are printed; the adjustment covers all fifteen.
+    assert (
+        "Paired differences with p0 "
+        "(p unadjusted; p_adj Benjamini-Hochberg over 15 pairs):" in lines
+    )
+    adjusted = result.compare_all_policies(adjust="bh")
+    printed = [line for line in lines if line.startswith("  p0 - ")]
+    assert len(printed) == 5
+    for line, pair in zip(printed, adjusted):
+        shown = _format_p_value(pair["p_adjusted"])[1:]
+        assert f"p_adj{shown}" in line
     assert any(
         line.startswith("No decision-ready winner: every paired CI with p0 that")
         for line in lines
@@ -1139,8 +1174,6 @@ def test_array_like_record_containers_still_work(container: str) -> None:
 def test_p_values_near_the_threshold_stay_distinguishable(
     p_value: float, text: str
 ) -> None:
-    from cje.data.models import _format_p_value
-
     assert _format_p_value(p_value) == text
 
 

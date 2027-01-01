@@ -67,7 +67,7 @@ with the oracle-jackknife variance of the difference (`method: "paired_if_oua"`)
 explicit bootstrap run it instead uses the joint (B × P) replicate matrix
 (`method: "paired_bootstrap"`). For many-pair
 sweeps use `results.compare_all_policies(adjust="bh")` (Benjamini-Hochberg-adjusted
-p-values).
+p-values, which `summary()` prints as `p_adj` with three or more policies).
 
 ---
 

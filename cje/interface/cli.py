@@ -375,7 +375,8 @@ def caveat_blocks(results: "EstimationResult") -> list:
     """The paired-difference block of summary(), as a list of line blocks.
 
     Empty with fewer than two policies; otherwise every paired difference
-    with its 95% CI and unadjusted p-value, focused on the best policy by
+    with its 95% CI and unadjusted p-value (plus the Benjamini-Hochberg
+    ``p_adj`` with three or more policies), focused on the best policy by
     point estimate when there are more than 10 pairs.
     """
     try:

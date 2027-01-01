@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- With three or more policies, `summary()` and `cje analyze` print the
+  Benjamini-Hochberg adjusted p-value as `p_adj` next to each pair's unadjusted
+  one, instead of pointing to `compare_all_policies(adjust="bh")`. The
+  adjustment covers every pair that can be tested, including pairs that are not
+  printed. Estimates, intervals, `p_value`, `significant` and two-policy output
+  are unchanged (#84).
+
 ## [0.12.0] - 2026-12-30
 
 CJE no longer reports "good" when the labels cannot support it. Statuses,
